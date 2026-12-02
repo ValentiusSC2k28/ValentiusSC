@@ -55,6 +55,7 @@ const DB = (() => {
     join: (name, pin, team) => rpc('hh_join', { p_name: name, p_pin: pin, p_team: team }),
     signOut: (token) => rpc('hh_signout', { p_token: token }).catch(() => {}),
     poll: (token, sinceAnn) => rpc('hh_poll', { p_token: token || null, p_since_ann: sinceAnn || 0 }),
+    teamMembers: (token, team) => rpc('hh_team_members', { p_token: token, p_team: team }),
   };
 
   // ═══ PUBLIC READS ═════════════════════════════════════════════════════════
@@ -92,6 +93,7 @@ const DB = (() => {
     scan: (t, code) => rpc('hh_hunt_scan', { p_token: t, p_code: code }),
     answer: (t, a) => rpc('hh_hunt_answer', { p_token: t, p_answer: a }),
     hint: (t) => rpc('hh_hunt_hint', { p_token: t }),
+    claim: (t) => rpc('hh_hunt_claim', { p_token: t }),
   };
 
   // ═══ ADMIN ════════════════════════════════════════════════════════════════
@@ -132,9 +134,9 @@ const DB = (() => {
     roomStart: (code) => rpc('hh_room_start', { p_token: null, p_code: code }),
     roomControl: (code, action) => rpc('hh_room_control', { p_token: null, p_code: code, p_action: action }),
     roomView: (code) => rpc('hh_admin_room_view', { p_code: code }),
-    huntRoutes: (mode) => rpc('hh_admin_hunt_routes', { p_mode: mode }),
     huntState: (status, delay, minutes) => rpc('hh_admin_hunt_state', { p_status: status, p_delay: delay, p_minutes: minutes }),
-    huntAdvance: (team) => rpc('hh_admin_hunt_advance', { p_team: team }),
+    huntTeam: (team, action, player) => rpc('hh_admin_hunt_team', { p_team: team, p_action: action, p_player: player || null }),
+    logout: (player, repick) => rpc('hh_admin_logout', { p_player: player || null, p_repick: !!repick }),
   };
 
   return { get ready() { return !!client; }, rpc, table, player, pub, lms, hunt, auth, admin };

@@ -42,6 +42,8 @@ create table if not exists hh_players (
   created_at timestamptz not null default now()
 );
 
+alter table hh_players add column if not exists repick boolean not null default false;
+
 create table if not exists hh_sessions (
   token_hash text primary key,
   player_id uuid not null references hh_players(id) on delete cascade,
@@ -145,33 +147,66 @@ create table if not exists hh_chat (
 );
 create index if not exists hh_chat_room on hh_chat(room_id, id);
 
-create table if not exists hh_hunt_stations (
+-- Old (v1) treasure hunt objects, replaced by the v2 tables below
+drop function if exists hh_hunt_row(int);
+drop function if exists hh_hunt_advance(int, uuid);
+drop function if exists hh_admin_hunt_routes(text);
+drop function if exists hh_admin_hunt_advance(int);
+drop table if exists hh_hunt_progress cascade;
+drop table if exists hh_hunt_stations cascade;
+
+create table if not exists hh_hunt_steps (
   id serial primary key,
-  name text not null,
-  place text not null default '',            -- admin-only note: where it is hidden
-  clue text not null default '',             -- shown to the team to find this station
-  challenge text not null default '',        -- shown after the scan
-  answer text not null default '',           -- accepted answers separated by |
-  check_mode text not null default 'text',   -- text | none | admin
-  hint text not null default '',
-  is_decoy boolean not null default false,
-  is_final boolean not null default false,
-  qr_token text not null unique default encode(extensions.gen_random_bytes(9), 'hex'),
-  short_code text not null unique default upper(substr(encode(extensions.gen_random_bytes(4), 'hex'), 1, 6)),
-  active boolean not null default true,
-  sort int not null default 0
+  label text not null default '',            -- admin-only name, e.g. "Lecture theatre"
+  sort int not null default 0,
+  active boolean not null default true
 );
 
-create table if not exists hh_hunt_progress (
+-- One card per step per team: its own clue, hint, question, password and QR code
+create table if not exists hh_hunt_cards (
+  id serial primary key,
+  step_id int not null references hh_hunt_steps(id) on delete cascade,
+  team_id int not null references hh_teams(id) on delete cascade,
+  clue text not null default '',             -- leads the team to where this QR code is hidden
+  hint text not null default '',             -- optional extra help for the clue (costs points)
+  hint_on boolean not null default false,
+  question text not null default '',         -- shown after scanning
+  answer text not null default '',           -- the password(s), separated by |
+  place text not null default '',            -- admin-only note: where the code is stuck
+  qr_token text not null unique default encode(extensions.gen_random_bytes(9), 'hex'),
+  short_code text not null unique default upper(substr(encode(extensions.gen_random_bytes(4), 'hex'), 1, 6)),
+  unique (step_id, team_id)
+);
+
+-- After the last password: who to snap with
+create table if not exists hh_hunt_finals (
   team_id int primary key references hh_teams(id) on delete cascade,
-  route int[] not null default '{}',
-  step int not null default 0,               -- stations completed
-  stage text not null default 'find',        -- find | challenge | waiting
-  hints_used int not null default 0,
+  riddle text not null default '',
+  hint text not null default '',
+  hint_on boolean not null default false
+);
+
+create table if not exists hh_hunt_decoys (
+  id serial primary key,
+  label text not null default '',
+  place text not null default '',
+  message text not null default '',
+  qr_token text not null unique default encode(extensions.gen_random_bytes(9), 'hex'),
+  short_code text not null unique default upper(substr(encode(extensions.gen_random_bytes(4), 'hex'), 1, 6)),
+  active boolean not null default true
+);
+
+create table if not exists hh_hunt_teams (
+  team_id int primary key references hh_teams(id) on delete cascade,
+  step int not null default 0,               -- clues completed
+  stage text not null default 'find',        -- find | question | done
   hint_shown boolean not null default false,
-  frozen_until timestamptz,
+  hints_used int not null default 0,
+  wrong_scans int not null default 0,
+  locked_until timestamptz,
+  navigator_player uuid references hh_players(id) on delete set null,
+  navigator_session text,                    -- the Navigator's phone (hash of its sign-in)
   finished_at timestamptz,
-  place int,
   last_message text not null default '',
   updated_at timestamptz not null default now()
 );
@@ -284,7 +319,16 @@ begin
       return jsonb_build_object('ok', false, 'error',
         'That name is already taken and the PIN does not match. If it is you, check your PIN. If not, add your surname.');
     end if;
-    update hh_players set failed_attempts = 0, locked_until = null, last_seen = now() where id = me.id;
+    if me.repick then
+      -- Admins asked everyone to choose their team again
+      if p_team is null or not exists (select 1 from hh_teams where id = p_team and active) then
+        return jsonb_build_object('ok', false, 'error', 'Welcome back! Pick your team colour, then tap the button again.');
+      end if;
+      update hh_players set team_id = p_team, repick = false, failed_attempts = 0, locked_until = null, last_seen = now() where id = me.id;
+      me.team_id := p_team;
+    else
+      update hh_players set failed_attempts = 0, locked_until = null, last_seen = now() where id = me.id;
+    end if;
   else
     if not hh_cfg_bool(array['signin','allowNew'], true) then
       return jsonb_build_object('ok', false, 'error', 'New sign-ups are closed. Ask an admin.');
@@ -458,8 +502,9 @@ begin
                  'players', (select count(*) from hh_room_players rp where rp.room_id = r.id),
                  'alive', (select count(*) from hh_room_players rp where rp.room_id = r.id and rp.alive and rp.role = 'player')) order by r.id desc), '[]'::jsonb)
                 from hh_rooms r where r.status in ('lobby', 'live') or r.ended_at > now() - interval '30 minutes'),
-    'hunt', (select coalesce(jsonb_agg(jsonb_build_object('team_id', h.team_id, 'step', h.step, 'total', coalesce(array_length(h.route, 1), 0),
-                 'stage', h.stage, 'place', h.place, 'hints', h.hints_used, 'frozen_until', h.frozen_until)), '[]'::jsonb) from hh_hunt_progress h),
+    'hunt', (select coalesce(jsonb_agg(jsonb_build_object('team_id', h.team_id, 'step', h.step, 'total', coalesce(array_length(hh_hunt_order(), 1), 0),
+                 'stage', h.stage, 'hints', h.hints_used, 'wrong', h.wrong_scans,
+                 'navigator', (select name from hh_players where id = h.navigator_player))), '[]'::jsonb) from hh_hunt_teams h),
     'hunt_state', hh_state_get('hunt'),
     'scoreboard', hh_state_get('scoreboard'),
     'log', (select coalesce(jsonb_agg(x), '[]'::jsonb) from (
@@ -484,8 +529,8 @@ begin
     delete from hh_state where key = 'scoreboard';
   elsif p_what = 'rooms' then delete from hh_rooms where true;
   elsif p_what = 'hunt' then
-    update hh_hunt_progress set step = 0, stage = 'find', hints_used = 0, hint_shown = false, frozen_until = null,
-      finished_at = null, place = null, last_message = '', updated_at = now();
+    update hh_hunt_teams set step = 0, stage = 'find', hint_shown = false, hints_used = 0, wrong_scans = 0, locked_until = null,
+      navigator_player = null, navigator_session = null, finished_at = null, last_message = '', updated_at = now();
     delete from hh_state where key = 'hunt';
   elsif p_what = 'players' then delete from hh_players where true;
   elsif p_what = 'announcements' then delete from hh_announcements where true;
@@ -499,7 +544,8 @@ create or replace function hh_lms_rules(p_rules jsonb) returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object('lives', 3, 'bad_eggs', 0, 'bad_ratio', 8, 'cooldown', 0, 'show_attacker', true,
                             'show_bad_count', true, 'chat', true, 'ghost_chat', false, 'late_join', false,
-                            'win_points', 50, 'kill_points', 0, 'backfire_points', 0, 'reveal_roles_at_end', true)
+                            'win_points', 50, 'kill_points', 0, 'backfire_points', 0, 'reveal_roles_at_end', true,
+                            'bad_lives', 0)
          || coalesce(hh_cfg() #> '{lms,defaults}', '{}'::jsonb)
          || coalesce(p_rules, '{}'::jsonb);
 $$;
@@ -649,7 +695,8 @@ begin
   if n - bad < 2 then bad := greatest(n - 2, 0); end if;
   with ranked as (select player_id, row_number() over (order by random()) as rn from hh_room_players where room_id = r.id)
   update hh_room_players rp set role = case when ranked.rn <= bad then 'bad' else 'player' end,
-         lives = coalesce((r.rules->>'lives')::int, 3), alive = true, kills = 0, last_attack_at = null, eliminated_at = null
+         lives = case when ranked.rn <= bad then greatest(coalesce((r.rules->>'bad_lives')::int, 0), 0) else coalesce((r.rules->>'lives')::int, 3) end,
+         alive = true, kills = 0, last_attack_at = null, eliminated_at = null
     from ranked where rp.room_id = r.id and rp.player_id = ranked.player_id;
   update hh_rooms set status = 'live', started_at = now(), ended_at = null, winner_player_id = null, round = round + 1 where id = r.id;
   perform hh_room_event(r.id, 'start', 'Round ' || (r.round + 1) || ' has started with ' || n || ' players' ||
@@ -690,6 +737,14 @@ begin
       v_res := 'out'; v_msg := tname || ' is a bad egg! It backfired and you are out.';
     else
       v_res := 'backfire'; v_msg := tname || ' is a bad egg! It backfired: you lost a life (' || a.lives || ' left).';
+    end if;
+    -- Bad eggs with limited lives also lose one when attacked
+    if coalesce((r.rules->>'bad_lives')::int, 0) > 0 then
+      update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = p_target returning * into t;
+      if t.lives <= 0 then
+        update hh_room_players set alive = false, eliminated_at = now() where room_id = r.id and player_id = p_target;
+        perform hh_room_event(r.id, 'out', tname || ' has been knocked out!');
+      end if;
     end if;
   else
     update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = p_target returning * into t;
@@ -757,9 +812,9 @@ begin
               'next_attack_at', case when mine.last_attack_at is null then null else mine.last_attack_at + make_interval(secs => greatest(v_cd, 1)) end)
               else jsonb_build_object('in', false, 'is_host', false) end,
     'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'team_id', p.team_id,
-                  'alive', rp.alive or rp.role = 'bad',
+                  'alive', rp.alive,
                   'role', case when r.status = 'ended' and coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end)
-                  order by (rp.alive or rp.role = 'bad') desc, p.name), '[]'::jsonb)
+                  order by rp.alive desc, p.name), '[]'::jsonb)
                   from hh_room_players rp join hh_players p on p.id = rp.player_id where rp.room_id = r.id),
     'events', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'body', body, 'at', created_at) order by id), '[]'::jsonb)
                  from (select * from hh_room_events where room_id = r.id and id > coalesce(p_since_event, 0) order by id desc limit 60) e),
@@ -805,113 +860,173 @@ begin
                  from (select * from hh_room_events where room_id = r.id order by id desc limit 30) e));
 end $$;
 
--- ─── TREASURE HUNT ──────────────────────────────────────────────────────────
-create or replace function hh_hunt_row(p_team int) returns hh_hunt_progress
+-- ─── TREASURE HUNT (v2: one QR per team per step, Navigator phone) ─────────
+-- Order of steps = active steps by sort. Each step has one card per team.
+create or replace function hh_hunt_order() returns int[]
+language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(id order by sort, id), '{}') from hh_hunt_steps where active;
+$$;
+
+-- Makes sure every step has a card for every team, and every team has a final riddle and progress row
+create or replace function hh_hunt_fill() returns void
 language plpgsql security definer set search_path = public as $$
-declare h hh_hunt_progress;
 begin
-  insert into hh_hunt_progress(team_id) values (p_team) on conflict (team_id) do nothing;
-  select * into h from hh_hunt_progress where team_id = p_team for update;
+  insert into hh_hunt_cards(step_id, team_id) select s.id, t.id from hh_hunt_steps s cross join hh_teams t on conflict (step_id, team_id) do nothing;
+  insert into hh_hunt_finals(team_id) select id from hh_teams on conflict (team_id) do nothing;
+  insert into hh_hunt_teams(team_id) select id from hh_teams on conflict (team_id) do nothing;
+end $$;
+
+create or replace function hh_hunt_fill_trg() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin perform hh_hunt_fill(); return null; end $$;
+
+-- A player who changes team stops being the old team's Navigator
+create or replace function hh_players_team_trg() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  if new.team_id is distinct from old.team_id then
+    update hh_hunt_teams set navigator_player = null, navigator_session = null where navigator_player = new.id;
+  end if;
+  return new;
+end $$;
+
+create or replace function hh_hunt_team(p_team int) returns hh_hunt_teams
+language plpgsql security definer set search_path = public as $$
+declare h hh_hunt_teams;
+begin
+  insert into hh_hunt_teams(team_id) values (p_team) on conflict (team_id) do nothing;
+  select * into h from hh_hunt_teams where team_id = p_team for update;
   return h;
 end $$;
 
-create or replace function hh_hunt_advance(p_team int, p_player uuid) returns text
-language plpgsql security definer set search_path = public as $$
-declare h hh_hunt_progress; v_total int; v_place int; v_pts int; v_station int := hh_cfg_num(array['hunt','stationPoints'], 0)::int;
+create or replace function hh_hunt_nav_name() returns text
+language sql stable security definer set search_path = public as $$
+  select coalesce(nullif(hh_cfg() #>> '{hunt,navigatorName}', ''), 'Navigator');
+$$;
+
+-- Only the team's Navigator, on their Navigator phone, may scan, answer and use hints
+create or replace function hh_hunt_require_nav(p_token text, me hh_players, h hh_hunt_teams) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_nav text := hh_hunt_nav_name();
 begin
-  h := hh_hunt_row(p_team);
-  v_total := coalesce(array_length(h.route, 1), 0);
-  if h.finished_at is not null then return 'Your team has already finished.'; end if;
-  perform hh_add_points(p_team, p_player, v_station, 'Treasure hunt station', 'Treasure Hunt', 'hunt');
-  if h.step + 1 >= v_total then
-    select count(*) + 1 into v_place from hh_hunt_progress where finished_at is not null;
-    update hh_hunt_progress set step = v_total, stage = 'find', hint_shown = false, finished_at = now(), place = v_place,
-           last_message = 'Finished!', updated_at = now() where team_id = p_team;
-    v_pts := coalesce((hh_cfg() #>> array['hunt','placePoints', (v_place - 1)::text])::int, (array[100,70,50,30])[v_place], 0);
-    perform hh_add_points(p_team, null, v_pts, 'Treasure hunt: finished #' || v_place, 'Treasure Hunt', 'hunt');
-    return 'You finished the hunt in place ' || v_place || '!';
+  if h.navigator_player is null then
+    raise exception 'Your team needs a % first. Tap "Be our %".', v_nav, v_nav;
   end if;
-  update hh_hunt_progress set step = step + 1, stage = 'find', hint_shown = false, last_message = 'Station complete!', updated_at = now()
-   where team_id = p_team;
-  return 'Correct! Your next clue is unlocked.';
+  if h.navigator_player <> me.id then
+    raise exception 'Only your team''s % (%) can do this.', v_nav, (select name from hh_players where id = h.navigator_player);
+  end if;
+  if h.navigator_session is null then
+    update hh_hunt_teams set navigator_session = hh_hash(p_token) where team_id = h.team_id;
+  elsif h.navigator_session <> hh_hash(p_token) then
+    raise exception 'You are the % on another phone. Tap "Use this phone" to move it here.', v_nav;
+  end if;
+end $$;
+
+create or replace function hh_hunt_started(s jsonb) returns boolean
+language sql stable set search_path = public as $$
+  select coalesce(s->>'status', 'off') = 'live' and (s->>'starts_at' is null or now() >= (s->>'starts_at')::timestamptz);
+$$;
+
+-- Become the Navigator (or move the role to this phone if you already are)
+create or replace function hh_hunt_claim(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; h hh_hunt_teams; v_nav text := hh_hunt_nav_name();
+begin
+  me := hh_me(p_token);
+  if me.team_id is null then raise exception 'You are not on a team yet.'; end if;
+  h := hh_hunt_team(me.team_id);
+  if h.navigator_player is not null and h.navigator_player <> me.id then
+    raise exception '% is already your team''s %.', (select name from hh_players where id = h.navigator_player), v_nav;
+  end if;
+  update hh_hunt_teams set navigator_player = me.id, navigator_session = hh_hash(p_token),
+         last_message = me.name || ' is the team''s ' || v_nav || '.', updated_at = now()
+   where team_id = me.team_id;
+  return jsonb_build_object('ok', true, 'message', 'You are now your team''s ' || v_nav || '. Only this phone can scan, answer and use hints.');
 end $$;
 
 create or replace function hh_hunt_view(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; h hh_hunt_progress; st hh_state; s jsonb := hh_state_get('hunt'); cur hh_hunt_stations; v_started boolean;
+declare me hh_players; h hh_hunt_teams; s jsonb := hh_state_get('hunt'); v_started boolean; v_order int[]; v_total int;
+        c hh_hunt_cards; f hh_hunt_finals; v_is_nav boolean;
 begin
   me := hh_me(p_token);
-  h := hh_hunt_row(me.team_id);
-  v_started := coalesce(s->>'status', 'off') = 'live' and (s->>'starts_at' is null or now() >= (s->>'starts_at')::timestamptz);
-  if v_started and h.finished_at is null and h.step < coalesce(array_length(h.route, 1), 0) then
-    select * into cur from hh_hunt_stations where id = h.route[h.step + 1];
+  insert into hh_hunt_teams(team_id) values (me.team_id) on conflict (team_id) do nothing;
+  select * into h from hh_hunt_teams where team_id = me.team_id;
+  v_order := hh_hunt_order(); v_total := coalesce(array_length(v_order, 1), 0);
+  v_started := hh_hunt_started(s);
+  if v_started and h.stage <> 'done' and h.step < v_total then
+    select * into c from hh_hunt_cards where step_id = v_order[h.step + 1] and team_id = me.team_id;
   end if;
+  if h.stage = 'done' then select * into f from hh_hunt_finals where team_id = me.team_id; end if;
+  v_is_nav := h.navigator_player is not null and h.navigator_player = me.id;
   return jsonb_build_object(
-    'now', now(),
-    'state', s,
-    'started', v_started,
-    'team_id', me.team_id,
-    'step', h.step, 'total', coalesce(array_length(h.route, 1), 0), 'stage', h.stage,
-    'finished', h.finished_at is not null, 'place', h.place, 'frozen_until', h.frozen_until,
-    'hints_used', h.hints_used, 'message', h.last_message,
-    'station', case when cur.id is null then null else jsonb_build_object(
-        'name', case when h.stage = 'find' then null else cur.name end,
-        'clue', cur.clue,
-        'challenge', case when h.stage in ('challenge', 'waiting') then cur.challenge else null end,
-        'check_mode', cur.check_mode,
-        'has_hint', cur.hint <> '',
-        'hint', case when h.hint_shown then cur.hint else null end) end,
+    'now', now(), 'state', s, 'started', v_started, 'team_id', me.team_id, 'nav_name', hh_hunt_nav_name(),
+    'navigator', case when h.navigator_player is null then null else jsonb_build_object(
+        'name', (select name from hh_players where id = h.navigator_player), 'is_me', v_is_nav,
+        'this_phone', v_is_nav and (h.navigator_session is null or h.navigator_session = hh_hash(p_token))) end,
+    'step', least(h.step, v_total), 'total', v_total, 'stage', h.stage, 'done', h.stage = 'done',
+    'locked_until', h.locked_until, 'hints_used', h.hints_used, 'wrong_scans', h.wrong_scans, 'message', h.last_message,
+    'clue', case when c.id is null then null else jsonb_build_object(
+        'text', c.clue,
+        'question', case when h.stage = 'question' then c.question else null end,
+        'hint', case when h.hint_shown and h.stage = 'find' then c.hint else null end,
+        'has_hint', h.stage = 'find' and c.hint_on and c.hint <> '' and not h.hint_shown) end,
+    'final', case when h.stage = 'done' then jsonb_build_object(
+        'riddle', coalesce(f.riddle, ''),
+        'hint', case when h.hint_shown then f.hint else null end,
+        'has_hint', coalesce(f.hint_on, false) and coalesce(f.hint, '') <> '' and not h.hint_shown) else null end,
     'hint_cost', hh_cfg_num(array['hunt','hintCost'], 10),
-    'race', (select coalesce(jsonb_agg(jsonb_build_object('team_id', t.id, 'step', coalesce(p.step, 0), 'total', coalesce(array_length(p.route, 1), 0),
-               'place', p.place) order by t.sort, t.id), '[]'::jsonb)
-               from hh_teams t left join hh_hunt_progress p on p.team_id = t.id where t.active)
+    'race', case when hh_cfg_bool(array['hunt','showRace'], true) then
+        (select coalesce(jsonb_agg(jsonb_build_object('team_id', t.id, 'step', least(coalesce(x.step, 0), v_total), 'total', v_total,
+                 'done', coalesce(x.stage, '') = 'done') order by t.sort, t.id), '[]'::jsonb)
+           from hh_teams t left join hh_hunt_teams x on x.team_id = t.id where t.active) else null end
   );
 end $$;
 
 create or replace function hh_hunt_scan(p_token text, p_code text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; h hh_hunt_progress; s jsonb := hh_state_get('hunt'); st hh_hunt_stations; v_code text := trim(coalesce(p_code, ''));
-        v_freeze int := hh_cfg_num(array['hunt','decoyFreezeSeconds'], 120)::int; v_msg text;
+declare me hh_players; h hh_hunt_teams; s jsonb := hh_state_get('hunt'); v_code text := trim(coalesce(p_code, ''));
+        v_order int[]; v_total int; c hh_hunt_cards; d hh_hunt_decoys; v_pen int; v_msg text;
 begin
   me := hh_me(p_token);
-  if coalesce(s->>'status', 'off') <> 'live' or (s->>'starts_at' is not null and now() < (s->>'starts_at')::timestamptz) then
-    raise exception 'The treasure hunt has not started.';
+  if not hh_hunt_started(s) then raise exception 'The treasure hunt has not started yet.'; end if;
+  h := hh_hunt_team(me.team_id);
+  perform hh_hunt_require_nav(p_token, me, h);
+  if h.stage = 'done' then
+    return jsonb_build_object('ok', false, 'message', 'Your team has found every clue. Go find your person!');
   end if;
-  if s->>'ends_at' is not null and now() > (s->>'ends_at')::timestamptz then raise exception 'The treasure hunt is over.'; end if;
-  -- accept a full link too: take what follows s=
   if v_code ~ '[?&]s=' then v_code := substring(v_code from '[?&]s=([A-Za-z0-9]+)'); end if;
-  select * into st from hh_hunt_stations where active and (qr_token = lower(v_code) or short_code = upper(v_code)) limit 1;
-  if not found then return jsonb_build_object('ok', false, 'message', 'That code was not recognised.'); end if;
-  h := hh_hunt_row(me.team_id);
-  if h.finished_at is not null then return jsonb_build_object('ok', false, 'message', 'Your team has already finished.'); end if;
-  if h.frozen_until is not null and h.frozen_until > now() then
-    return jsonb_build_object('ok', false, 'message', 'Your team is frozen for a little longer.');
+  v_code := coalesce(v_code, '');
+
+  select * into d from hh_hunt_decoys where active and (qr_token = lower(v_code) or short_code = upper(v_code)) limit 1;
+  if found then
+    v_pen := abs(hh_cfg_num(array['hunt','decoyPenalty'], 10)::int);
+    perform hh_add_points(me.team_id, null, -v_pen, 'Treasure hunt: decoy QR code', 'Treasure Hunt', 'hunt');
+    v_msg := coalesce(nullif(d.message, ''), 'Decoy! That is not the clue you are looking for.') ||
+             case when v_pen > 0 then ' −' || v_pen || ' points.' else '' end;
+    update hh_hunt_teams set wrong_scans = wrong_scans + 1, last_message = v_msg, updated_at = now() where team_id = me.team_id;
+    return jsonb_build_object('ok', false, 'penalty', v_pen, 'message', v_msg);
   end if;
-  if st.is_decoy then
-    update hh_hunt_progress set frozen_until = now() + make_interval(secs => v_freeze),
-           last_message = 'Decoy! Frozen by ' || me.name || '.', updated_at = now() where team_id = me.team_id;
-    return jsonb_build_object('ok', false, 'message', 'Decoy! Your team is frozen for ' || ceil(v_freeze / 60.0) || ' minute(s).');
+
+  select * into c from hh_hunt_cards where qr_token = lower(v_code) or short_code = upper(v_code) limit 1;
+  if not found then
+    return jsonb_build_object('ok', false, 'message', 'That code was not recognised. Check it and try again.');
   end if;
-  if h.step >= coalesce(array_length(h.route, 1), 0) then
-    return jsonb_build_object('ok', false, 'message', 'Your team has no route yet. Ask an admin.');
-  end if;
-  if st.id <> h.route[h.step + 1] then
-    if st.id = any (h.route[1:h.step]) then
-      return jsonb_build_object('ok', false, 'message', 'Your team has already done this station.');
+  v_order := hh_hunt_order(); v_total := coalesce(array_length(v_order, 1), 0);
+  if c.team_id = me.team_id and h.step < v_total and c.step_id = v_order[h.step + 1] then
+    if h.stage = 'question' then
+      return jsonb_build_object('ok', true, 'message', 'You already scanned this one. Answer the question.');
     end if;
-    return jsonb_build_object('ok', false, 'message', 'This is not your team''s next station. Keep looking!');
+    update hh_hunt_teams set stage = 'question', last_message = 'Clue ' || (h.step + 1) || ' found!', updated_at = now()
+     where team_id = me.team_id;
+    return jsonb_build_object('ok', true, 'message', 'Clue found! Answer the question to unlock your next clue.');
   end if;
-  if h.stage <> 'find' then
-    return jsonb_build_object('ok', true, 'message', 'Station found. Complete the challenge.');
-  end if;
-  if st.check_mode = 'none' then
-    v_msg := hh_hunt_advance(me.team_id, me.id);
-    return jsonb_build_object('ok', true, 'message', 'Station found! ' || v_msg);
-  end if;
-  update hh_hunt_progress set stage = case when st.check_mode = 'admin' then 'waiting' else 'challenge' end,
-         last_message = me.name || ' found ' || st.name || '.', updated_at = now() where team_id = me.team_id;
-  return jsonb_build_object('ok', true, 'message', 'You found ' || st.name || '! ' ||
-    case when st.check_mode = 'admin' then 'Do the task and show an admin.' else 'Answer the challenge.' end);
+
+  v_pen := abs(hh_cfg_num(array['hunt','wrongScanPenalty'], 10)::int);
+  perform hh_add_points(me.team_id, null, -v_pen, 'Treasure hunt: wrong QR code', 'Treasure Hunt', 'hunt');
+  v_msg := 'That is not the clue you are looking for.' || case when v_pen > 0 then ' −' || v_pen || ' points.' else '' end;
+  update hh_hunt_teams set wrong_scans = wrong_scans + 1, last_message = v_msg, updated_at = now() where team_id = me.team_id;
+  return jsonb_build_object('ok', false, 'penalty', v_pen, 'message', v_msg);
 end $$;
 
 create or replace function hh_norm(t text) returns text language sql immutable set search_path = public as $$
@@ -920,49 +1035,62 @@ $$;
 
 create or replace function hh_hunt_answer(p_token text, p_answer text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; h hh_hunt_progress; st hh_hunt_stations; ok boolean;
+declare me hh_players; h hh_hunt_teams; c hh_hunt_cards; v_order int[]; v_total int; ok boolean; any_set boolean;
+        v_lock int := hh_cfg_num(array['hunt','wrongAnswerLockSeconds'], 30)::int; v_until timestamptz;
 begin
   me := hh_me(p_token);
-  h := hh_hunt_row(me.team_id);
-  if h.stage <> 'challenge' then return jsonb_build_object('ok', false, 'message', 'Find the station first.'); end if;
-  select * into st from hh_hunt_stations where id = h.route[h.step + 1];
-  select exists (select 1 from unnest(string_to_array(st.answer, '|')) a where hh_norm(a) <> '' and hh_norm(a) = hh_norm(p_answer)) into ok;
-  if not ok then return jsonb_build_object('ok', false, 'message', 'Not quite. Try again.'); end if;
-  return jsonb_build_object('ok', true, 'message', hh_hunt_advance(me.team_id, me.id));
+  if not hh_hunt_started(hh_state_get('hunt')) then raise exception 'The treasure hunt is not running.'; end if;
+  h := hh_hunt_team(me.team_id);
+  perform hh_hunt_require_nav(p_token, me, h);
+  if h.stage <> 'question' then return jsonb_build_object('ok', false, 'message', 'Scan your clue''s QR code first.'); end if;
+  if h.locked_until is not null and h.locked_until > now() then
+    return jsonb_build_object('ok', false, 'locked_until', h.locked_until,
+      'message', 'Wait ' || ceil(extract(epoch from h.locked_until - now()))::int || ' more second(s) before trying again.');
+  end if;
+  v_order := hh_hunt_order(); v_total := coalesce(array_length(v_order, 1), 0);
+  select * into c from hh_hunt_cards where step_id = v_order[h.step + 1] and team_id = me.team_id;
+  select exists (select 1 from unnest(string_to_array(coalesce(c.answer, ''), '|')) a where hh_norm(a) <> '') into any_set;
+  select exists (select 1 from unnest(string_to_array(coalesce(c.answer, ''), '|')) a where hh_norm(a) <> '' and hh_norm(a) = hh_norm(p_answer)) into ok;
+  if any_set and not ok then
+    v_until := now() + make_interval(secs => greatest(v_lock, 0));
+    update hh_hunt_teams set locked_until = v_until, last_message = 'Wrong password.', updated_at = now() where team_id = me.team_id;
+    return jsonb_build_object('ok', false, 'locked_until', v_until,
+      'message', 'Wrong password.' || case when v_lock > 0 then ' Try again in ' || v_lock || ' seconds.' else '' end);
+  end if;
+  if h.step + 1 >= v_total then
+    update hh_hunt_teams set step = v_total, stage = 'done', hint_shown = false, locked_until = null, finished_at = now(),
+           last_message = 'All clues found!', updated_at = now() where team_id = me.team_id;
+    return jsonb_build_object('ok', true, 'done', true, 'message', 'Correct! That was the last clue. Now find your person!');
+  end if;
+  update hh_hunt_teams set step = step + 1, stage = 'find', hint_shown = false, locked_until = null,
+         last_message = 'Clue ' || (h.step + 2) || ' unlocked!', updated_at = now() where team_id = me.team_id;
+  return jsonb_build_object('ok', true, 'message', 'Correct! Your next clue is unlocked.');
 end $$;
 
 create or replace function hh_hunt_hint(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; h hh_hunt_progress; v_cost int := hh_cfg_num(array['hunt','hintCost'], 10)::int;
+declare me hh_players; h hh_hunt_teams; c hh_hunt_cards; f hh_hunt_finals; v_order int[]; v_ok boolean := false;
+        v_cost int := abs(hh_cfg_num(array['hunt','hintCost'], 10)::int);
 begin
   me := hh_me(p_token);
-  h := hh_hunt_row(me.team_id);
+  h := hh_hunt_team(me.team_id);
+  perform hh_hunt_require_nav(p_token, me, h);
   if h.hint_shown then return jsonb_build_object('ok', true); end if;
-  if h.finished_at is not null then return jsonb_build_object('ok', false); end if;
-  update hh_hunt_progress set hint_shown = true, hints_used = hints_used + 1, updated_at = now() where team_id = me.team_id;
-  perform hh_add_points(me.team_id, null, -abs(v_cost), 'Treasure hunt hint', 'Treasure Hunt', 'hunt');
+  if h.stage = 'find' then
+    v_order := hh_hunt_order();
+    select * into c from hh_hunt_cards where step_id = v_order[h.step + 1] and team_id = me.team_id;
+    v_ok := coalesce(c.hint_on, false) and coalesce(c.hint, '') <> '';
+  elsif h.stage = 'done' then
+    select * into f from hh_hunt_finals where team_id = me.team_id;
+    v_ok := coalesce(f.hint_on, false) and coalesce(f.hint, '') <> '';
+  else
+    raise exception 'Hints are only for clues, not for passwords.';
+  end if;
+  if not v_ok then raise exception 'No hint is available for this clue.'; end if;
+  update hh_hunt_teams set hint_shown = true, hints_used = hints_used + 1, last_message = me.name || ' used a hint.', updated_at = now()
+   where team_id = me.team_id;
+  perform hh_add_points(me.team_id, null, -v_cost, 'Treasure hunt hint', 'Treasure Hunt', 'hunt');
   return jsonb_build_object('ok', true);
-end $$;
-
--- Admin: build routes. p_mode 'rotate' (each team starts at a different station) or 'shuffle'
-create or replace function hh_admin_hunt_routes(p_mode text) returns void
-language plpgsql security definer set search_path = public as $$
-declare base int[]; fin int[]; t record; i int := 0; n int; rt int[];
-begin
-  if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
-  select coalesce(array_agg(id order by sort, id), '{}') into base from hh_hunt_stations where active and not is_decoy and not is_final;
-  select coalesce(array_agg(id order by sort, id), '{}') into fin from hh_hunt_stations where active and not is_decoy and is_final;
-  n := coalesce(array_length(base, 1), 0);
-  for t in select id from hh_teams where active order by sort, id loop
-    if n = 0 then rt := '{}';
-    elsif p_mode = 'shuffle' then select array_agg(x order by random()) into rt from unnest(base) x;
-    else rt := base[(i % n) + 1 : n] || base[1 : (i % n)];
-    end if;
-    insert into hh_hunt_progress(team_id, route) values (t.id, rt || fin)
-    on conflict (team_id) do update set route = excluded.route, step = 0, stage = 'find', hints_used = 0, hint_shown = false,
-      frozen_until = null, finished_at = null, place = null, last_message = '', updated_at = now();
-    i := i + 1;
-  end loop;
 end $$;
 
 create or replace function hh_admin_hunt_state(p_status text, p_delay int, p_minutes int) returns void
@@ -970,9 +1098,12 @@ language plpgsql security definer set search_path = public as $$
 declare v jsonb; v_start timestamptz := now() + make_interval(secs => greatest(coalesce(p_delay, 0), 0));
 begin
   if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
+  perform hh_hunt_fill();
   if p_status = 'live' then
     v := jsonb_build_object('status', 'live', 'starts_at', v_start,
            'ends_at', case when coalesce(p_minutes, 0) > 0 then v_start + make_interval(mins => p_minutes) else null end);
+  elsif p_status = 'resume' then
+    v := hh_state_get('hunt') || jsonb_build_object('status', 'live');
   else
     v := hh_state_get('hunt') || jsonb_build_object('status', p_status);
   end if;
@@ -980,12 +1111,77 @@ begin
   on conflict (key) do update set value = excluded.value, updated_at = now();
 end $$;
 
--- Admin: approve a task / skip a team past its current station
-create or replace function hh_admin_hunt_advance(p_team int) returns text
+-- Admin controls for one team: advance | back | scanned | unlock | clear_nav | set_nav | reset
+create or replace function hh_admin_hunt_team(p_team int, p_action text, p_player uuid default null) returns text
 language plpgsql security definer set search_path = public as $$
+declare h hh_hunt_teams; v_total int := coalesce(array_length(hh_hunt_order(), 1), 0);
 begin
   if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
-  return hh_hunt_advance(p_team, null);
+  h := hh_hunt_team(p_team);
+  if p_action = 'advance' then
+    if h.step + 1 >= v_total then
+      update hh_hunt_teams set step = v_total, stage = 'done', hint_shown = false, locked_until = null, finished_at = coalesce(finished_at, now()),
+             last_message = 'An admin moved your team on.', updated_at = now() where team_id = p_team;
+    else
+      update hh_hunt_teams set step = step + 1, stage = 'find', hint_shown = false, locked_until = null,
+             last_message = 'An admin moved your team on.', updated_at = now() where team_id = p_team;
+    end if;
+  elsif p_action = 'back' then
+    update hh_hunt_teams set step = greatest(least(step, v_total) - 1, 0), stage = 'find',
+           hint_shown = false, locked_until = null, finished_at = null, updated_at = now() where team_id = p_team;
+  elsif p_action = 'scanned' then
+    update hh_hunt_teams set stage = 'question', updated_at = now() where team_id = p_team and stage = 'find';
+  elsif p_action = 'unlock' then
+    update hh_hunt_teams set locked_until = null, updated_at = now() where team_id = p_team;
+  elsif p_action = 'clear_nav' then
+    update hh_hunt_teams set navigator_player = null, navigator_session = null, updated_at = now() where team_id = p_team;
+  elsif p_action = 'set_nav' then
+    if not exists (select 1 from hh_players where id = p_player and team_id = p_team) then raise exception 'That player is not on this team.'; end if;
+    update hh_hunt_teams set navigator_player = p_player, navigator_session = null, updated_at = now(),
+           last_message = (select name from hh_players where id = p_player) || ' is the team''s ' || hh_hunt_nav_name() || '.' where team_id = p_team;
+  elsif p_action = 'reset' then
+    update hh_hunt_teams set step = 0, stage = 'find', hint_shown = false, hints_used = 0, wrong_scans = 0, locked_until = null,
+           finished_at = null, last_message = '', updated_at = now() where team_id = p_team;
+  else raise exception 'Unknown action.';
+  end if;
+  insert into hh_audit(actor, action, target) values ((select email from hh_admins where user_id = auth.uid()), 'hunt ' || p_action,
+    coalesce((select name from hh_teams where id = p_team), '?'));
+  return 'Done.';
+end $$;
+
+-- ─── TEAM PAGES & SIGN-OUT CONTROLS ────────────────────────────────────────
+create or replace function hh_team_members(p_token text, p_team int) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; v_secs int := hh_cfg_num(array['teamPage','onlineSeconds'], 90)::int;
+begin
+  me := hh_me(p_token);
+  return jsonb_build_object('now', now(), 'team_id', p_team,
+    'members', (select coalesce(jsonb_agg(jsonb_build_object('name', name, 'last_seen', last_seen,
+                  'online', last_seen > now() - make_interval(secs => v_secs), 'me', id = me.id)
+                  order by (last_seen > now() - make_interval(secs => v_secs)) desc, lower(name)), '[]'::jsonb)
+                  from hh_players where team_id = p_team));
+end $$;
+
+-- Log out everyone (p_player null) or one player. p_repick: they choose their team again at next sign-in.
+create or replace function hh_admin_logout(p_player uuid, p_repick boolean) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
+  if p_player is null then
+    select count(distinct player_id) into n from hh_sessions;
+    delete from hh_sessions where true;
+    if p_repick then update hh_players set repick = true where true; end if;
+    update hh_hunt_teams set navigator_session = null where true;
+  else
+    select count(*) into n from hh_sessions where player_id = p_player;
+    delete from hh_sessions where player_id = p_player;
+    if p_repick then update hh_players set repick = true where id = p_player; end if;
+    update hh_hunt_teams set navigator_session = null where navigator_player = p_player;
+  end if;
+  insert into hh_audit(actor, action, target) values ((select email from hh_admins where user_id = auth.uid()),
+    'logout' || case when p_repick then ' + re-pick teams' else '' end, coalesce((select name from hh_players where id = p_player), 'everyone'));
+  return n;
 end $$;
 
 -- ─── AUDIT LOG (every admin change) ─────────────────────────────────────────
@@ -1022,12 +1218,19 @@ begin new.updated_at := now(); return new; end $$;
 do $$
 declare t text;
 begin
-  foreach t in array array['hh_settings','hh_state','hh_teams','hh_games','hh_activities','hh_announcements','hh_points','hh_players','hh_hunt_stations','hh_admins','hh_rooms']
+  foreach t in array array['hh_settings','hh_state','hh_teams','hh_games','hh_activities','hh_announcements','hh_points','hh_players','hh_admins','hh_rooms',
+                           'hh_hunt_steps','hh_hunt_cards','hh_hunt_finals','hh_hunt_decoys']
   loop
     execute format('drop trigger if exists hh_audit on %I', t);
     execute format('create trigger hh_audit after insert or update or delete on %I for each row execute function hh_audit_trg()', t);
   end loop;
 end $$;
+drop trigger if exists hh_hunt_fill on hh_hunt_steps;
+create trigger hh_hunt_fill after insert on hh_hunt_steps for each statement execute function hh_hunt_fill_trg();
+drop trigger if exists hh_hunt_fill on hh_teams;
+create trigger hh_hunt_fill after insert on hh_teams for each statement execute function hh_hunt_fill_trg();
+drop trigger if exists hh_team_change on hh_players;
+create trigger hh_team_change after update of team_id on hh_players for each row execute function hh_players_team_trg();
 drop trigger if exists hh_points_bi on hh_points;
 create trigger hh_points_bi before insert on hh_points for each row execute function hh_points_bi();
 drop trigger if exists hh_touch on hh_settings;
@@ -1038,7 +1241,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['hh_settings','hh_state','hh_teams','hh_players','hh_sessions','hh_admins','hh_points','hh_games','hh_activities',
-                           'hh_announcements','hh_rooms','hh_room_players','hh_room_events','hh_chat','hh_hunt_stations','hh_hunt_progress','hh_audit']
+                           'hh_announcements','hh_rooms','hh_room_players','hh_room_events','hh_chat','hh_hunt_steps','hh_hunt_cards','hh_hunt_finals','hh_hunt_decoys','hh_hunt_teams','hh_audit']
   loop
     execute format('alter table %I enable row level security', t);
     execute format('grant select, insert, update, delete on %I to anon, authenticated', t);
@@ -1063,7 +1266,9 @@ do $$
 declare f text;
 begin
   foreach f in array array['hh_me(text)','hh_add_points(integer,uuid,integer,text,text,text)','hh_room_finish(integer)',
-    'hh_room_event(integer,text,text)','hh_hunt_row(integer)','hh_hunt_advance(integer,uuid)','hh_audit_trg()','hh_points_bi()',
+    'hh_room_event(integer,text,text)','hh_audit_trg()','hh_points_bi()',
+    'hh_hunt_order()','hh_hunt_fill()','hh_hunt_fill_trg()','hh_players_team_trg()','hh_hunt_team(integer)','hh_hunt_nav_name()',
+    'hh_hunt_require_nav(text,hh_players,hh_hunt_teams)','hh_hunt_started(jsonb)',
     'hh_team_totals()','hh_cfg()','hh_cfg_num(text[],numeric)','hh_cfg_bool(text[],boolean)','hh_state_get(text)','hh_lms_rules(jsonb)']
   loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
@@ -1074,7 +1279,7 @@ end $$;
 insert into hh_settings(key, value) values ('app', '{}'::jsonb) on conflict (key) do nothing;
 
 insert into hh_teams(name, color, motto, sort)
-select * from (values ('Red', '#E23B3B', '', 1), ('Green', '#1E9E4A', '', 2), ('Blue', '#2F7BEA', '', 3), ('Purple', '#8B46E0', '', 4)) v(name, color, motto, sort)
+select * from (values ('Red', '#E23B3B', '', 1), ('Green', '#1E9E4A', '', 2), ('Blue', '#2F7BEA', '', 3), ('Purple', '#8B46E0', '', 4), ('Pink', '#F4A6C8', '', 5)) v(name, color, motto, sort)
 where not exists (select 1 from hh_teams);
 
 insert into hh_games(name, description, points, sort)
@@ -1085,5 +1290,31 @@ insert into hh_activities(title, details, time_label, status, sort)
 select * from (values ('Arrival and sign-in', 'Open the site, pick your team and set your PIN.', '', 'live', 1),
                       ('Games', '', '', 'upcoming', 2), ('Winner reveal', '', '', 'upcoming', 3)) v(title, details, time_label, status, sort)
 where not exists (select 1 from hh_activities);
+
+-- One-time: add the Pink team to databases set up before it existed
+do $$
+begin
+  if not exists (select 1 from hh_state where key = 'migr_pink') then
+    insert into hh_teams(name, color, motto, sort)
+    select 'Pink', '#F4A6C8', '', coalesce(max(sort), 0) + 1 from hh_teams having not bool_or(lower(name) = 'pink') or count(*) = 0;
+    insert into hh_state(key, value) values ('migr_pink', '{}'::jsonb);
+  end if;
+end $$;
+
+-- Sample treasure hunt (8 steps) so the admin editor has something to edit. Only added when there are no steps yet.
+do $$
+begin
+  if not exists (select 1 from hh_hunt_steps) then
+    insert into hh_hunt_steps(label, sort) select 'Step ' || g, g from generate_series(1, 8) g;
+    update hh_hunt_cards c set
+      clue = 'Sample clue ' || s.sort || ' for Team ' || t.name || '. Replace it in Admin → Treasure hunt.',
+      hint = 'Sample hint ' || s.sort || '.', hint_on = true,
+      question = 'Sample question ' || s.sort || ': type the password "test".', answer = 'test'
+      from hh_hunt_steps s, hh_teams t where s.id = c.step_id and t.id = c.team_id;
+    update hh_hunt_finals f set riddle = 'Sample final riddle for Team ' || t.name || ': describe your committee member here.',
+      hint = 'Sample final hint.', hint_on = true from hh_teams t where t.id = f.team_id;
+    insert into hh_hunt_decoys(label, message) values ('Decoy 1', ''), ('Decoy 2', '');
+  end if;
+end $$;
 
 select 'Hue & Harmony setup complete' as result;

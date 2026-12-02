@@ -151,7 +151,7 @@ const ADMIN = {
             <strong>${esc(tm.name)}</strong><span class="big-num">${totals[t.team_id] ?? 0}</span><small>${t.players} players · ${t.online} online</small></div>`; }).join('')}</div>
           <div class="grid2">
             ${box('Rooms', o.rooms.length ? `<ul class="list">${o.rooms.map((r) => `<li><a href="#/admin/lms/${esc(r.code)}"><strong>${esc(r.code)}</strong> ${esc(r.name)}</a><span class="tag ${r.status === 'live' ? 'tag-live' : ''}">${esc(r.status)}</span><small>${r.players} in${r.status === 'live' ? ', ' + r.alive + ' standing' : ''}</small></li>`).join('')}</ul>` : '<p class="muted">No rooms.</p>')}
-            ${box('Treasure hunt', o.hunt.length ? `<ul class="list">${o.hunt.map((h) => { const tm = App.team(h.team_id); return `<li><span class="dot" style="background:${esc(tm ? tm.color : '#999')}"></span><strong>${esc(tm ? tm.name : h.team_id)}</strong><span>${h.step}/${h.total}</span><small>${esc(h.stage)}${h.place ? ' · ' + ordinal(h.place) : ''}</small></li>`; }).join('')}</ul>` : '<p class="muted">Not set up yet.</p>')}
+            ${box('Treasure hunt', o.hunt.length ? `<ul class="list">${o.hunt.map((h) => { const tm = App.team(h.team_id); return `<li><span class="dot" style="background:${esc(tm ? tm.color : '#999')}"></span><strong>${esc(tm ? tm.name : h.team_id)}</strong><span>${Math.min(h.step, h.total)}/${h.total}</span><small>${h.stage === 'done' ? 'finished' : esc(h.stage)}${h.navigator ? ' · ' + esc(h.navigator) : ' · no ' + esc(Settings.get().hunt.navigatorName || 'Navigator')}${h.wrong ? ' · ' + h.wrong + ' wrong' : ''}</small></li>`; }).join('')}</ul>` : '<p class="muted">Not set up yet.</p>')}
           </div>
           ${box('Live log', `<ul class="log admin-log">${o.log.map((l) => `<li><small class="muted">${esc(fmtTime(l.at))}</small> ${esc(l.text)}</li>`).join('')}</ul>`)}`;
       });
@@ -270,6 +270,7 @@ const ADMIN = {
           <td>${pts[p.id] || 0}</td><td><small>${esc(fmtTime(p.last_seen))}</small></td>
           <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.award" data-id="${p.id}" data-team="${p.team_id}" data-name="${esc(p.name)}">Award</button>
           <button class="btn small btn-ghost" data-act="adm.pin" data-id="${p.id}" data-name="${esc(p.name)}">Reset PIN</button>
+          <button class="btn small btn-ghost" data-act="adm.logoutOne" data-id="${p.id}" data-name="${esc(p.name)}">Log out</button>
           <button class="btn small btn-ghost" data-act="adm.del" data-table="hh_players" data-id="${p.id}" data-confirm="Remove ${esc(p.name)}? Their points stay with their team.">Remove</button></td></tr>`).join('')}
         </tbody></table></div>`);
     },
@@ -289,7 +290,7 @@ const ADMIN = {
           ${F('Most players in a room', 'lms.maxPlayers', 'number')}${F('Fewest players to start', 'lms.minPlayers', 'number')}${F('Seconds between chat messages', 'lms.chatGapSeconds', 'number')}</div>
           <h3 class="h4">Default rules for new rooms</h3><div class="set-grid">
           ${F('Lives each', 'lms.defaults.lives', 'number')}${F('Bad eggs (0 = automatic)', 'lms.defaults.bad_eggs', 'number')}${F('Automatic: 1 bad egg per … players', 'lms.defaults.bad_ratio', 'number')}
-          ${F('Seconds between attacks', 'lms.defaults.cooldown', 'number')}${F('Winner points', 'lms.defaults.win_points', 'number')}${F('Points per elimination', 'lms.defaults.kill_points', 'number')}
+          ${F('Bad eggs\' lives (0 = they can never be knocked out)', 'lms.defaults.bad_lives', 'number')}${F('Seconds between attacks', 'lms.defaults.cooldown', 'number')}${F('Winner points', 'lms.defaults.win_points', 'number')}${F('Points per elimination', 'lms.defaults.kill_points', 'number')}
           ${F('Points to a bad egg\'s team when someone backfires on them', 'lms.defaults.backfire_points', 'number')}
           ${F('Show who eliminated whom', 'lms.defaults.show_attacker', 'bool')}${F('Announce how many bad eggs', 'lms.defaults.show_bad_count', 'bool')}${F('Chat on', 'lms.defaults.chat', 'bool')}
           ${F('Eliminated players can still chat', 'lms.defaults.ghost_chat', 'bool')}${F('Players can join after the start', 'lms.defaults.late_join', 'bool')}${F('Show the bad eggs at the end', 'lms.defaults.reveal_roles_at_end', 'bool')}</div>
@@ -317,40 +318,85 @@ const ADMIN = {
   // ─── TREASURE HUNT ───────────────────────────────────────────────────────
   hunt: {
     label: 'Treasure hunt',
-    intro: 'Set up stations, build each team\'s route, print the QR codes, then start the hunt and watch the race.',
+    intro: 'Write every clue, question, password, hint and final riddle here, print the QR codes, then run the hunt and watch the race. Players never see this page.',
     async render() {
-      const [stations, progress, state] = await Promise.all([DB.table('hh_hunt_stations').list('sort'), DB.table('hh_hunt_progress').list('team_id'), DB.table('hh_state').list('key')]);
-      AdminApp.cache.stations = stations;
+      const [steps, cards, finals, decoys, teamsRows, state, players] = await Promise.all([
+        DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_cards').list('id'), DB.table('hh_hunt_finals').list('team_id'),
+        DB.table('hh_hunt_decoys').list('id'), DB.table('hh_hunt_teams').list('team_id'), DB.table('hh_state').list('key'), DB.table('hh_players').list('name'),
+      ]);
+      steps.sort((a, b) => a.sort - b.sort || a.id - b.id);
+      AdminApp.cache.hunt = { steps, cards, finals, decoys };
       const hs = (state.find((s) => s.key === 'hunt') || {}).value || {};
-      const sname = Object.fromEntries(stations.map((s) => [s.id, s.name]));
-      return `${box('Run the hunt', `<p>Status: <strong>${esc(hs.status || 'off')}</strong>${hs.starts_at ? ` · starts ${esc(fmtTime(hs.starts_at))}` : ''}${hs.ends_at ? ` · ends ${esc(fmtTime(hs.ends_at))}` : ''}</p>
-          <form class="inline-form" data-submit="adm.huntStart"><div class="field"><label class="field-label" for="h-delay">Start in (seconds)</label><input class="input short" id="h-delay" name="delay" type="number" min="0" value="10"/></div>
-          <div class="field"><label class="field-label" for="h-min">Time limit (minutes, 0 = none)</label><input class="input short" id="h-min" name="minutes" type="number" min="0" value="45"/></div><button class="btn btn-gold">Start the hunt</button></form>
-          <div class="btn-row"><button class="btn" data-act="adm.huntState" data-s="off">Pause (hide clues)</button><button class="btn" data-act="adm.huntState" data-s="ended">End the hunt</button></div>`)}
-        ${box('Team progress and routes', `<div class="btn-row"><button class="btn" data-act="adm.routes" data-mode="rotate">Build routes: each team starts at a different station</button><button class="btn" data-act="adm.routes" data-mode="shuffle">Build routes: random order</button></div>
-          <p class="muted small">Building routes resets every team's progress. Final stations always come last; decoys are never on a route.</p>
-          <div class="table-wrap"><table class="table"><thead><tr><th>Team</th><th>Route</th><th>Done</th><th>Now</th><th>Hints</th><th></th></tr></thead><tbody>
-          ${App.teams.map((t) => { const p = progress.find((x) => x.team_id === t.id) || { route: [], step: 0, stage: 'find', hints_used: 0 }; return `<tr><td><span class="dot" style="background:${esc(t.color)}"></span> ${esc(t.name)}</td>
-            <td><small>${(p.route || []).map((id, i) => `<span class="${i < p.step ? 'muted' : i === p.step ? 'strong' : ''}">${esc(sname[id] || '#' + id)}</span>`).join(' → ') || '—'}</small><br><button class="link small" data-act="adm.routeEdit" data-team="${t.id}" data-route="${esc((p.route || []).join(','))}">Edit route</button></td>
-            <td>${p.step}/${(p.route || []).length}${p.place ? ' · ' + ordinal(p.place) : ''}</td><td>${esc(p.stage)}${p.frozen_until && Date.parse(p.frozen_until) > Date.now() ? ' <span class="tag">frozen</span>' : ''}</td><td>${p.hints_used}</td>
-            <td class="nowrap">${p.stage === 'waiting' ? `<button class="btn small btn-gold" data-act="adm.huntAdvance" data-team="${t.id}">Approve task</button>` : `<button class="btn small btn-ghost" data-act="adm.huntAdvance" data-team="${t.id}">Skip station</button>`}
-            ${p.frozen_until ? `<button class="btn small btn-ghost" data-act="adm.unfreeze" data-team="${t.id}">Unfreeze</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div>`)}
-        ${box('Stations', `<p class="muted small">Answers: separate accepted answers with | (e.g. <code>nephron | nephrons</code>). Check mode: <strong>text</strong> = the team types the answer; <strong>none</strong> = scanning is enough; <strong>admin</strong> = an admin approves a task.</p>
-          ${stations.map((s, i) => `<form class="row-form" data-submit="adm.stationSave" data-id="${s.id}">
-            <div class="card-head"><strong>#${s.id} ${esc(s.name)}</strong><span class="code">Code: ${esc(s.short_code)}</span></div>
-            <div class="grid3"><div class="field"><label class="field-label">Name (seen after scanning)</label><input class="input" name="name" value="${esc(s.name)}"/></div>
-            <div class="field"><label class="field-label">Where it is (admins only)</label><input class="input" name="place" value="${esc(s.place)}"/></div>
-            <div class="field"><label class="field-label">Check mode</label><select class="input" name="check_mode">${['text', 'none', 'admin'].map((m) => `<option ${s.check_mode === m ? 'selected' : ''}>${m}</option>`).join('')}</select></div></div>
-            <div class="field"><label class="field-label">Clue that leads to this station</label><textarea class="input" name="clue" rows="2">${esc(s.clue)}</textarea></div>
-            <div class="grid2"><div class="field"><label class="field-label">Challenge after scanning</label><textarea class="input" name="challenge" rows="2">${esc(s.challenge)}</textarea></div>
-            <div class="field"><label class="field-label">Accepted answers</label><input class="input" name="answer" value="${esc(s.answer)}"/><label class="field-label">Hint</label><input class="input" name="hint" value="${esc(s.hint)}"/></div></div>
-            <div class="btn-row"><label class="switch"><input type="checkbox" name="is_final" ${s.is_final ? 'checked' : ''}/> Final station</label><label class="switch"><input type="checkbox" name="is_decoy" ${s.is_decoy ? 'checked' : ''}/> Decoy</label><label class="switch"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}/> Active</label><span class="grow"></span>
-            <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_stations" data-id="${s.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
-            <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_stations" data-id="${s.id}" data-dir="1" ${i === stations.length - 1 ? 'disabled' : ''}>↓</button>
-            <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_stations" data-id="${s.id}">Delete</button><button class="btn small btn-primary">Save</button></div></form>`).join('')}
-          <div class="btn-row"><button class="btn btn-gold" data-act="adm.stationAdd">+ Add a station</button><button class="btn" data-act="adm.qrSheet">Print QR codes</button></div>`)}
-        ${box('Hunt settings', `<div class="set-grid">${F('Hunt shown in the app', 'hunt.enabled', 'bool')}${F('In-app camera scanner', 'hunt.cameraScan', 'bool')}${F('Points by finishing place', 'hunt.placePoints', 'numlist', '1st, 2nd, 3rd, 4th')}
-          ${F('Hint cost (points)', 'hunt.hintCost', 'number')}${F('Decoy freeze (seconds)', 'hunt.decoyFreezeSeconds', 'number')}${F('Points per station completed', 'hunt.stationPoints', 'number')}</div>${saveBtn()}`)}`;
+      const active = steps.filter((s) => s.active), total = active.length;
+      const pname = Object.fromEntries(players.map((p) => [p.id, p.name]));
+      const nav = SET.get('hunt.navigatorName') || 'Navigator';
+      const card = (step, team) => cards.find((c) => c.step_id === step && c.team_id === team) || null;
+      const stageWord = { find: 'looking for the code', question: 'answering the question', done: 'finished, finding their person' };
+
+      const run = box('Run the hunt', `<p>Status: <strong>${esc(hs.status || 'not started')}</strong>${hs.starts_at ? ` · started ${esc(fmtTime(hs.starts_at))}` : ''} · ${total} active clue step${total === 1 ? '' : 's'}</p>
+        <form class="inline-form" data-submit="adm.huntStart"><div class="field"><label class="field-label" for="h-delay">Countdown before the start (seconds)</label><input class="input short" id="h-delay" name="delay" type="number" min="0" value="10"/></div>
+          <button class="btn btn-gold">Start the hunt for every team</button></form>
+        <div class="btn-row"><button class="btn" data-act="adm.huntState" data-s="paused">Pause</button><button class="btn" data-act="adm.huntState" data-s="resume">Resume</button>
+          <button class="btn" data-act="adm.huntState" data-s="ended">End the hunt</button><button class="btn btn-ghost" data-act="adm.huntResetAll">Reset every team's progress</button></div>
+        <p class="muted small">Teams choose their ${esc(nav)} before or after the start. Points are not given automatically: enter the winners in Scores.</p>`);
+
+      const progress = box('Teams right now', `<div class="table-wrap"><table class="table"><thead><tr><th>Team</th><th>${esc(nav)}</th><th>Clues</th><th>Now</th><th>Hints</th><th>Wrong scans</th><th></th></tr></thead><tbody>
+        ${App.teams.map((t) => { const p = teamsRows.find((x) => x.team_id === t.id) || { step: 0, stage: 'find', hints_used: 0, wrong_scans: 0 };
+          const locked = p.locked_until && Date.parse(p.locked_until) > Date.now();
+          return `<tr><td class="nowrap"><span class="dot" style="background:${esc(t.color)}"></span> ${esc(t.name)}</td>
+            <td><select class="input small" data-change="adm.navSet" data-team="${t.id}"><option value="">— none —</option>${players.filter((x) => x.team_id === t.id).map((x) => `<option value="${x.id}" ${x.id === p.navigator_player ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
+            <td>${Math.min(p.step, total)}/${total}</td><td><small>${esc(stageWord[p.stage] || p.stage)}${locked ? ' · <span class="tag">locked</span>' : ''}</small></td><td>${p.hints_used}</td><td>${p.wrong_scans}</td>
+            <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="back" title="Go back one clue">◀ Back</button>
+              <button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="advance" title="Skip to the next clue">Next ▶</button>
+              ${p.stage === 'find' ? `<button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="scanned" title="Count the QR code as scanned">Mark scanned</button>` : ''}
+              ${locked ? `<button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="unlock">Unlock</button>` : ''}
+              <button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="reset" data-confirm="Start ${esc(t.name)} again from Clue 1?">Reset</button></td></tr>`; }).join('')}
+        </tbody></table></div><p class="muted small">Changing the ${esc(nav)} here lets that player's next phone take over (useful if a battery dies).</p>`);
+
+      const settings = box('Hunt settings', `<div class="set-grid">${F('Hunt shown in the app', 'hunt.enabled', 'bool')}${F('Name for the team\'s scanning phone', 'hunt.navigatorName', 'text', 'e.g. Navigator, Pathfinder, Compass Keeper')}
+        ${F('Hint cost (points)', 'hunt.hintCost', 'number')}${F('Wrong QR code penalty (points, every scan)', 'hunt.wrongScanPenalty', 'number')}${F('Decoy QR code penalty (points)', 'hunt.decoyPenalty', 'number')}
+        ${F('Lock after a wrong password (seconds)', 'hunt.wrongAnswerLockSeconds', 'number')}${F('Show the live race', 'hunt.showRace', 'bool')}${F('In-app camera scanner', 'hunt.cameraScan', 'bool')}</div>${saveBtn()}`);
+
+      const stepsHtml = steps.map((s, i) => `<details class="step-box" ${AdminApp.cache.openStep === s.id ? 'open' : ''} data-step="${s.id}">
+          <summary><strong>Clue step ${s.active ? active.indexOf(s) + 1 : '–'}</strong> ${s.label ? '· ' + esc(s.label) : ''} ${s.active ? '' : '<span class="tag">off</span>'}<span class="grow"></span><small class="muted">tap to edit</small></summary>
+          <form class="row-form" data-submit="adm.stepSave" data-id="${s.id}"><div class="grid2"><div class="field"><label class="field-label">Step name (admins only)</label><input class="input" name="label" value="${esc(s.label)}" placeholder="e.g. Library"/></div>
+            <div class="btn-row"><label class="switch"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}/> In use</label></div></div>
+            <div class="btn-row"><button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_steps" data-id="${s.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>Move up</button>
+            <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_steps" data-id="${s.id}" data-dir="1" ${i === steps.length - 1 ? 'disabled' : ''}>Move down</button>
+            <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_steps" data-id="${s.id}" data-confirm="Delete this step and all 5 of its QR codes?">Delete step</button><span class="grow"></span><button class="btn small btn-primary">Save step</button></div></form>
+          ${App.teams.map((t) => { const c = card(s.id, t.id); if (!c) return `<p class="muted small">No card for ${esc(t.name)} yet. Reload this page.</p>`; return `
+            <form class="row-form team-card-form" data-submit="adm.cardSave" data-id="${c.id}" style="--c:${esc(t.color)}">
+              <div class="card-head"><strong><span class="dot" style="background:${esc(t.color)}"></span> Team ${esc(t.name)}</strong><span class="code">Code ${esc(c.short_code)}</span></div>
+              <div class="field"><label class="field-label">Clue that leads to this QR code</label><textarea class="input" name="clue" rows="2">${esc(c.clue)}</textarea></div>
+              <div class="grid2"><div class="field"><label class="field-label">Hint for the clue (optional)</label><input class="input" name="hint" value="${esc(c.hint)}"/></div>
+                <div class="field"><label class="field-label">Where the code is stuck (admins only)</label><input class="input" name="place" value="${esc(c.place)}"/></div></div>
+              <div class="field"><label class="field-label">Question shown after scanning</label><textarea class="input" name="question" rows="2">${esc(c.question)}</textarea></div>
+              <div class="field"><label class="field-label">Password(s): the correct answer. Separate options with |</label><input class="input" name="answer" value="${esc(c.answer)}"/></div>
+              <div class="btn-row"><label class="switch"><input type="checkbox" name="hint_on" ${c.hint_on ? 'checked' : ''}/> Hint available</label><span class="grow"></span>
+                <button type="button" class="btn small btn-ghost" data-act="adm.cardCopy" data-id="${c.id}" data-what="question">Copy question + password to all teams</button>
+                <button type="button" class="btn small btn-ghost" data-act="adm.cardCopy" data-id="${c.id}" data-what="clue">Copy clue + hint to all teams</button>
+                <button class="btn small btn-primary">Save</button></div></form>`; }).join('')}
+        </details>`).join('');
+      const stepsBox = box(`Clue steps (${total} in use)`, `<p class="muted small">Each step has its own QR code for every team, so teams can share a location without sharing codes. Steps run in this order. Answers ignore capitals, spaces and punctuation; if you leave the password empty, any answer unlocks the next clue.</p>
+        ${stepsHtml || '<p class="muted">No steps yet.</p>'}<div class="btn-row"><button class="btn btn-gold" data-act="adm.stepAdd">+ Add a clue step</button><button class="btn" data-act="adm.qrSheet">Print all QR codes</button></div>`);
+
+      const finalsBox = box('Final riddle: who to snap with', `<p class="muted small">Shown after a team's last password, with "Finished! Go find your person". Each team can have a different committee member.</p>
+        ${App.teams.map((t) => { const f = finals.find((x) => x.team_id === t.id) || { riddle: '', hint: '', hint_on: false }; return `<form class="row-form team-card-form" data-submit="adm.finalSave" data-team="${t.id}" style="--c:${esc(t.color)}">
+          <div class="card-head"><strong><span class="dot" style="background:${esc(t.color)}"></span> Team ${esc(t.name)}</strong></div>
+          <div class="field"><label class="field-label">Riddle describing their person</label><textarea class="input" name="riddle" rows="3">${esc(f.riddle)}</textarea></div>
+          <div class="field"><label class="field-label">Hint (optional)</label><input class="input" name="hint" value="${esc(f.hint)}"/></div>
+          <div class="btn-row"><label class="switch"><input type="checkbox" name="hint_on" ${f.hint_on ? 'checked' : ''}/> Hint available</label><span class="grow"></span><button class="btn small btn-primary">Save</button></div></form>`; }).join('')}`);
+
+      const decoysBox = box(`Decoy QR codes (${decoys.filter((d) => d.active).length} in use)`, `<p class="muted small">Scanning a decoy costs the team the decoy penalty. Leave the message empty for the standard "not the clue you are looking for".</p>
+        ${decoys.map((d) => `<form class="row-form" data-submit="adm.decoySave" data-id="${d.id}"><div class="card-head"><strong>${esc(d.label || 'Decoy')}</strong><span class="code">Code ${esc(d.short_code)}</span></div>
+          <div class="grid3"><div class="field"><label class="field-label">Name (admins only)</label><input class="input" name="label" value="${esc(d.label)}"/></div>
+          <div class="field"><label class="field-label">Where it is (admins only)</label><input class="input" name="place" value="${esc(d.place)}"/></div>
+          <div class="field"><label class="field-label">Message players see</label><input class="input" name="message" value="${esc(d.message)}"/></div></div>
+          <div class="btn-row"><label class="switch"><input type="checkbox" name="active" ${d.active ? 'checked' : ''}/> In use</label><span class="grow"></span>
+          <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_decoys" data-id="${d.id}">Delete</button><button class="btn small btn-primary">Save</button></div></form>`).join('')}
+        <button class="btn btn-gold" data-act="adm.decoyAdd">+ Add a decoy</button>`);
+
+      return run + progress + stepsBox + finalsBox + decoysBox + settings;
     },
   },
 
@@ -435,8 +481,11 @@ const ADMIN = {
     label: 'Danger zone',
     intro: 'For clearing test data before the event. These cannot be undone.',
     render() {
-      const items = [['points', 'Delete all points', 'Every team and player goes back to 0.'], ['rooms', 'Delete all game rooms', 'Ends every Last Man Standing room.'],
-        ['hunt', 'Reset hunt progress', 'Teams keep their routes but start again.'], ['announcements', 'Delete all announcements', ''], ['players', 'Delete all players', 'Everyone has to sign up again.']];
+      const items = [['points', 'Delete all points', 'Every team and player goes back to 0.'],
+        ['logout', 'Log everyone out', 'Everyone signs in again with their name and PIN. Teams stay the same.'],
+        ['logout-repick', 'Log everyone out and let them re-pick teams', 'Everyone signs in again and chooses their team colour. Use this after testing.'],
+        ['rooms', 'Delete all game rooms', 'Ends every Last Man Standing room.'],
+        ['hunt', 'Reset hunt progress', 'Every team starts again from Clue 1 and chooses a new Navigator. Clues stay.'], ['announcements', 'Delete all announcements', ''], ['players', 'Delete all players', 'Everyone has to sign up again.']];
       return box('Reset', `<ul class="list">${items.map(([k, l, d]) => `<li><span class="grow"><strong>${esc(l)}</strong><br><small class="muted">${esc(d)}</small></span><button class="btn small btn-coral" data-act="adm.reset" data-what="${k}" data-label="${esc(l)}">${esc(l)}</button></li>`).join('')}</ul>`);
     },
   },
@@ -516,6 +565,10 @@ Object.assign(ACTIONS, {
     const pin = await promptBox(`New PIN for ${el.dataset.name} (${Settings.get().signin.pinLength} digits)`, { type: 'text' });
     if (pin) guard(null, async () => { await DB.admin.resetPin(el.dataset.id, pin.trim()); toast(`PIN changed. Tell ${el.dataset.name} their new PIN.`, 'good', 5000); });
   },
+  'adm.logoutOne': async (el) => {
+    if (!(await confirmBox(`Log ${el.dataset.name} out on every phone? They sign back in with their name and PIN.`, 'Log out'))) return;
+    guard(el, async () => { await DB.admin.logout(el.dataset.id, false); toast(`${el.dataset.name} is logged out.`, 'good'); });
+  },
   'adm.award': async (el) => {
     const v = await promptBox(`Points for ${el.dataset.name} (counts for their team too)`, { type: 'number' });
     if (!v) return;
@@ -535,34 +588,42 @@ Object.assign(ACTIONS, {
   },
 
   // Hunt
-  'adm.huntState': (el) => guard(el, async () => { await DB.admin.huntState(el.dataset.s, 0, 0); adminDone('Hunt ' + el.dataset.s + '.'); }),
-  'adm.routes': async (el) => {
-    if (!(await confirmBox('Build new routes? Every team\'s hunt progress resets.', 'Build routes'))) return;
-    guard(el, async () => { await DB.admin.huntRoutes(el.dataset.mode); adminDone('Routes built.'); });
+  'adm.huntState': (el) => guard(el, async () => { await DB.admin.huntState(el.dataset.s, 0, 0); adminDone({ paused: 'Hunt paused.', resume: 'Hunt resumed.', ended: 'Hunt ended.' }[el.dataset.s] || 'Done.'); }),
+  'adm.huntResetAll': async (el) => {
+    if (!(await confirmBox('Reset every team to Clue 1 and clear their Navigators? Points already lost or spent stay.', 'Reset all'))) return;
+    guard(el, async () => { await DB.admin.reset('hunt'); adminDone('Every team starts again from Clue 1.'); });
   },
-  'adm.routeEdit': async (el) => {
-    const names = (AdminApp.cache.stations || []).map((s) => `#${s.id} ${s.name}`).join(', ');
-    const v = await promptBox(`Station numbers in order, separated by commas. Stations: ${names}`, { value: el.dataset.route });
-    if (v == null) return;
-    const route = v.split(',').map((x) => Number(x.replace('#', '').trim())).filter((x) => x > 0);
-    guard(null, async () => {
-      const exists = await DB.table('hh_hunt_progress').list('team_id', true, (q) => q.eq('team_id', Number(el.dataset.team)));
-      if (exists.length) await DB.table('hh_hunt_progress').update({ team_id: Number(el.dataset.team) }, { route, step: 0, stage: 'find', finished_at: null, place: null });
-      else await DB.table('hh_hunt_progress').insert({ team_id: Number(el.dataset.team), route });
-      adminDone('Route saved. That team starts from the beginning.');
-    });
+  'adm.huntTeam': async (el) => {
+    if (el.dataset.confirm && !(await confirmBox(el.dataset.confirm, 'Yes'))) return;
+    guard(el, async () => { await DB.admin.huntTeam(Number(el.dataset.team), el.dataset.do); adminDone('Done.'); });
   },
-  'adm.huntAdvance': (el) => guard(el, async () => { const m = await DB.admin.huntAdvance(Number(el.dataset.team)); adminDone(m); }),
-  'adm.unfreeze': (el) => guard(el, async () => { await DB.table('hh_hunt_progress').update({ team_id: Number(el.dataset.team) }, { frozen_until: null }); adminDone('Unfrozen.'); }),
-  'adm.stationAdd': (el) => guard(el, async () => { await DB.table('hh_hunt_stations').insert({ name: 'New station', sort: Date.now() % 1e6 }); adminDone('Station added.'); }),
+  'adm.stepAdd': (el) => guard(el, async () => {
+    const steps = AdminApp.cache.hunt.steps;
+    const s = await DB.table('hh_hunt_steps').insert({ label: '', sort: (steps.length ? Math.max(...steps.map((x) => x.sort)) : 0) + 1 });
+    AdminApp.cache.openStep = s && s.id; adminDone('Step added, with a QR code for every team.');
+  }),
+  'adm.cardCopy': async (el) => {
+    const c = AdminApp.cache.hunt.cards.find((x) => x.id === Number(el.dataset.id)); if (!c) return;
+    const form = el.closest('form'); const what = el.dataset.what;
+    const patch = what === 'question' ? { question: form.question.value, answer: form.answer.value } : { clue: form.clue.value, hint: form.hint.value, hint_on: form.hint_on.checked };
+    if (!(await confirmBox(what === 'question' ? 'Give every team this same question and password for this step?' : 'Give every team this same clue and hint for this step?', 'Copy to all'))) return;
+    AdminApp.cache.openStep = c.step_id;
+    guard(el, async () => { await DB.table('hh_hunt_cards').update({ step_id: c.step_id }, patch); adminDone('Copied to every team.'); });
+  },
+  'adm.decoyAdd': (el) => guard(el, async () => { await DB.table('hh_hunt_decoys').insert({ label: 'Decoy ' + (AdminApp.cache.hunt.decoys.length + 1) }); adminDone('Decoy added.'); }),
   'adm.qrSheet': (el) => guard(el, async () => {
     if (!window.QRCode) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'; s.onload = res; s.onerror = () => rej(new Error('Could not load the QR maker.')); document.head.appendChild(s); });
-    const stations = (await DB.table('hh_hunt_stations').list('sort')).filter((s) => s.active);
+    const [steps, cards, decoys] = await Promise.all([DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_cards').list('id'), DB.table('hh_hunt_decoys').list('id')]);
+    const active = steps.filter((s) => s.active).sort((a, b) => a.sort - b.sort || a.id - b.id);
     const base = location.origin + location.pathname;
+    const items = [];
+    active.forEach((s, i) => App.teams.forEach((t) => { const c = cards.find((x) => x.step_id === s.id && x.team_id === t.id); if (c) items.push({ id: 'c' + c.id, token: c.qr_token, code: c.short_code, tag: `Step ${i + 1} · ${t.name}${c.place ? ' · ' + c.place : ''}`, color: t.color }); }));
+    decoys.filter((d) => d.active).forEach((d) => items.push({ id: 'd' + d.id, token: d.qr_token, code: d.short_code, tag: `${d.label || 'Decoy'}${d.place ? ' · ' + d.place : ''}`, color: '#999999' }));
     const area = $('#print-area');
-    area.innerHTML = `<div class="print-bar"><button class="btn btn-primary" onclick="window.print()">Print</button><button class="btn btn-ghost" onclick="document.body.classList.remove('printing')">Close</button><span>One code per station. Stick each at its place. The number in the corner is for admins.</span></div>
-      <div class="qr-grid">${stations.map((s) => `<div class="qr-card"><div class="qr" id="qr-${s.id}"></div><strong>${esc(Settings.get().app.name)}</strong><span>Scan me or type <b>${esc(s.short_code)}</b></span><small>#${s.id}${s.is_decoy ? ' · D' : ''}</small></div>`).join('')}</div>`;
-    stations.forEach((s) => new QRCode(document.getElementById('qr-' + s.id), { text: `${base}?s=${s.qr_token}`, width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M }));
+    area.innerHTML = `<div class="print-bar"><button class="btn btn-primary" onclick="window.print()">Print</button><button class="btn btn-ghost" onclick="document.body.classList.remove('printing')">Close</button>
+      <span>${items.length} codes. The small label in the corner is for admins (step, team, place). Cut along the dashed lines.</span></div>
+      <div class="qr-grid">${items.map((it) => `<div class="qr-card"><small class="qr-tag" style="border-color:${esc(it.color)}">${esc(it.tag)}</small><div class="qr" id="qr-${it.id}"></div><strong>${esc(Settings.get().app.name)}</strong><span>Scan me, or type <b>${esc(it.code)}</b></span></div>`).join('')}</div>`;
+    items.forEach((it) => new QRCode(document.getElementById('qr-' + it.id), { text: `${base}?s=${it.token}`, width: 190, height: 190, correctLevel: QRCode.CorrectLevel.M }));
     document.body.classList.add('printing');
   }),
 
@@ -591,7 +652,11 @@ Object.assign(ACTIONS, {
   'adm.reset': async (el) => {
     const word = await promptBox(`Type RESET to confirm: ${el.dataset.label}`, { okLabel: 'Confirm' });
     if (word !== 'RESET') return word != null && toast('Not reset.', 'info');
-    guard(el, async () => { await DB.admin.reset(el.dataset.what); adminDone('Done.'); });
+    guard(el, async () => {
+      const w = el.dataset.what;
+      if (w === 'logout' || w === 'logout-repick') { const n = await DB.admin.logout(null, w === 'logout-repick'); adminDone(`${n} player(s) logged out.`); }
+      else { await DB.admin.reset(w); adminDone('Done.'); }
+    });
   },
 });
 
@@ -632,8 +697,14 @@ Object.assign(SUBMITS, {
     const r = await DB.admin.roomCreate(form.name.value, form.is_public.checked, Number(form.max.value), LMS.readRules(form));
     location.hash = '#/admin/lms/' + r.code;
   }),
-  'adm.huntStart': (form, btn) => guard(btn, async () => { await DB.admin.huntState('live', Number(form.delay.value), Number(form.minutes.value)); adminDone('Hunt started.'); }),
-  'adm.stationSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_stations').update({ id: Number(form.dataset.id) }, formRow(form, ['name', 'place', 'check_mode', 'clue', 'challenge', 'answer', 'hint', 'is_final', 'is_decoy', 'active'])); toast('Saved.', 'good'); }),
+  'adm.huntStart': async (form, btn) => {
+    if (!(await confirmBox(`Start the treasure hunt for every team in ${Number(form.delay.value) || 0} seconds?`, 'Start'))) return;
+    guard(btn, async () => { await DB.admin.huntState('live', Number(form.delay.value), 0); adminDone('Hunt started.'); });
+  },
+  'adm.stepSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_steps').update({ id: Number(form.dataset.id) }, formRow(form, ['label', 'active'])); AdminApp.cache.openStep = Number(form.dataset.id); adminDone('Step saved.'); }),
+  'adm.cardSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_cards').update({ id: Number(form.dataset.id) }, formRow(form, ['clue', 'hint', 'hint_on', 'question', 'answer', 'place'])); toast('Saved.', 'good'); }),
+  'adm.finalSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_finals').update({ team_id: Number(form.dataset.team) }, formRow(form, ['riddle', 'hint', 'hint_on'])); toast('Saved.', 'good'); }),
+  'adm.decoySave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_decoys').update({ id: Number(form.dataset.id) }, formRow(form, ['label', 'place', 'message', 'active'])); toast('Saved.', 'good'); }),
   'adm.adminAdd': (form, btn) => guard(btn, async () => { await DB.admin.addAdmin(form.email.value.trim()); adminDone('Admin added.'); }),
 });
 
@@ -644,6 +715,11 @@ Object.assign(CHANGES, {
     $('#res-places').innerHTML = pts.map((p, i) => `<div class="place-row grid2" data-place="${i + 1}"><div class="field"><label class="field-label">${ordinal(i + 1)} place</label>${teamSelect('t' + i, null, true)}</div>
       <div class="field"><label class="field-label">Points</label><input class="input" type="number" value="${p}"/></div></div>`).join('') || '<p class="muted">This game has no points set. Add them in Games.</p>';
   },
+  'adm.navSet': (el) => guard(null, async () => {
+    const team = Number(el.dataset.team);
+    if (el.value) await DB.admin.huntTeam(team, 'set_nav', el.value); else await DB.admin.huntTeam(team, 'clear_nav');
+    toast('Saved.', 'good');
+  }),
   'adm.playerTeam': (el) => guard(null, async () => { await DB.table('hh_players').update({ id: el.dataset.id }, { team_id: Number(el.value) }); toast('Team changed.', 'good'); }),
 });
 

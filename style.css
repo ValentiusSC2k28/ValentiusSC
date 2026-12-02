@@ -257,6 +257,68 @@ select.input { appearance: auto; }
 .race-fill { height: 100%; background: var(--c); border-radius: 6px; transition: width .6s; }
 .qr-reader { width: 100%; min-height: 260px; border-radius: var(--r-sm); overflow: hidden; background: #000; }
 
+/* ─── Team pages ───────────────────────────────────────────────────────── */
+a.board-row { text-decoration: none; color: inherit; }
+a.board-row:hover .board-bar { filter: brightness(.97); }
+.plain-link { color: inherit; text-decoration: none; border-bottom: 1px dashed currentColor; }
+.team-chip a { display: inline-flex; align-items: center; gap: 6px; color: inherit; text-decoration: none; }
+.team-hero { background: var(--c); color: var(--ink); border-radius: var(--r); padding: 18px; margin: 6px 0 12px; box-shadow: var(--shadow); }
+.team-hero .h1 { margin-bottom: .2em; }
+.team-switch { display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 10px; }
+.team-switch a { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; padding: 7px 12px; border-radius: 999px; background: rgba(255,255,255,.14); color: #fff; text-decoration: none; font-weight: 600; font-size: .9rem; }
+.team-switch a.on { background: #fff; color: var(--ink); }
+.members { list-style: none; margin: 0; padding: 0; }
+.members li { display: flex; align-items: center; gap: 10px; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+.members li.me { background: var(--team-soft); border-radius: 10px; padding-left: 8px; padding-right: 8px; }
+.presence { width: 12px; height: 12px; border-radius: 50%; background: #cfc9bd; flex: none; }
+.presence.on { background: #22b35e; box-shadow: 0 0 0 4px rgba(34,179,94,.2); }
+.active-txt { color: #198754; font-weight: 600; }
+
+/* ─── Treasure hunt ────────────────────────────────────────────────────── */
+.hunt-hero { display: flex; align-items: center; gap: 14px; margin: 6px 0 12px; }
+.hunt-hero .h1 { margin: 0; color: #fff; text-shadow: 0 3px 0 rgba(0,0,0,.25); }
+.hunt-hero p { margin: 2px 0 0; opacity: .85; }
+.compass { width: 58px; height: 58px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--gold); color: var(--outline); box-shadow: 0 4px 0 var(--outline); animation: wobble 4s ease-in-out infinite; }
+.compass .ic { width: 34px; height: 34px; }
+@keyframes wobble { 0%, 100% { transform: rotate(-8deg); } 50% { transform: rotate(8deg); } }
+.nav-banner { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: rgba(255,255,255,.14); border-radius: var(--r-sm); padding: 10px 14px; margin-bottom: 12px; }
+.nav-banner.me { background: var(--gold); color: var(--outline); box-shadow: 0 3px 0 var(--outline); }
+.nav-banner.need { background: #fff; color: var(--ink); border-left: 6px solid var(--coral); }
+.trail { display: flex; align-items: center; flex-wrap: wrap; row-gap: 8px; margin: 4px 0 14px; }
+.trail-dot { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: .8rem; flex: none;
+  border: 3px dashed rgba(255,255,255,.55); color: rgba(255,255,255,.8); }
+.trail-dot.done { background: var(--c); border: 3px solid #fff; color: #fff; text-shadow: 0 1px 2px rgba(0,0,0,.4); }
+.trail-dot.now { border: 3px solid var(--gold); color: var(--gold); box-shadow: 0 0 0 0 rgba(255,196,20,.7); animation: beacon 1.6s infinite; }
+.trail-dot.chest { width: 38px; height: 38px; border-style: solid; color: var(--gold); }
+.trail-dot.chest .ic { width: 20px; height: 20px; }
+.trail-line { flex: 1 1 6px; min-width: 6px; max-width: 26px; height: 3px; background: rgba(255,255,255,.35); border-radius: 2px; }
+@keyframes beacon { 70% { box-shadow: 0 0 0 10px rgba(255,196,20,0); } 100% { box-shadow: 0 0 0 0 rgba(255,196,20,0); } }
+.parchment { position: relative; color: #3b2a14; border-radius: 6px 18px 8px 16px; padding: 22px 20px 18px; margin: 0 0 14px;
+  background: #f5e6c4; background-image: radial-gradient(circle at 15% 20%, rgba(255,255,255,.55), transparent 45%), radial-gradient(circle at 85% 90%, rgba(150,100,40,.18), transparent 50%);
+  border: 2px solid #d4b47a; box-shadow: 0 6px 0 #b8925a, 0 14px 30px rgba(0,0,0,.3); transform: rotate(-.6deg); }
+.parchment::before { content: ''; position: absolute; inset: 7px; border: 1.5px dashed rgba(120,80,30,.35); border-radius: 4px 14px 6px 12px; pointer-events: none; }
+.parch-label { font-family: var(--font-display); font-size: 1.25rem; color: #8a4b12; margin: 0 0 8px; letter-spacing: .03em; }
+.parchment .clue { font-size: 1.2rem; font-weight: 500; line-height: 1.5; }
+.parchment.found { border-color: var(--gold); }
+.parchment .hint-box { background: rgba(255,255,255,.6); }
+.parchment .input { background: #fffdf6; }
+.hint-btn { margin-top: 10px; color: #6b4310 !important; border-color: #c9a46a !important; }
+.lock-line { font-weight: 700; color: var(--bad); }
+.hunt-msg { text-align: center; font-weight: 600; background: rgba(0,0,0,.18); border-radius: 999px; padding: 6px 14px; margin: 0 auto 14px; width: fit-content; max-width: 100%; }
+.done-card { border-top: 6px solid var(--gold); }
+.done-card .ic { color: #d79b00; }
+.hunt-card .ic.big { color: var(--team-mid); }
+
+/* Admin: hunt editor */
+.step-box { border: 2px solid var(--line); border-radius: var(--r-sm); margin-bottom: 10px; background: #fff; }
+.step-box > summary { display: flex; align-items: center; gap: 8px; padding: 12px 14px; cursor: pointer; list-style: none; }
+.step-box > summary::-webkit-details-marker { display: none; }
+.step-box[open] > summary { border-bottom: 1px solid var(--line); background: #faf7f0; }
+.step-box > form { margin: 10px; }
+.team-card-form { border-left: 6px solid var(--c); }
+.qr-tag { position: absolute; top: 6px; left: 8px; right: 8px; text-align: left; color: #555; border-left: 4px solid #999; padding-left: 6px; font-size: .72rem; }
+.qr-card { padding-top: 30px; }
+
 /* ─── Reveal ───────────────────────────────────────────────────────────── */
 .reveal { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; background: var(--sky-deep); color: #fff; padding: 24px; text-align: center; transition: background .6s; overflow-y: auto; }
 .reveal.won { background: var(--c); color: var(--ink); }
@@ -349,7 +411,6 @@ body.printing .print-area { display: block; background: #fff; color: #000; min-h
 .qr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
 .qr-card { border: 2px dashed #999; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; break-inside: avoid; position: relative; }
 .qr-card strong { font-family: var(--font-display); font-weight: 400; font-size: 1.2rem; }
-.qr-card small { position: absolute; top: 6px; right: 10px; color: #777; }
 @media print {
   .print-bar { display: none; }
   body.printing { background: #fff; }

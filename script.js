@@ -44,7 +44,7 @@ const DEFAULT_SETTINGS = {
     teamLabel: 'Your team',
     teamHint: 'Pick the team you were assigned. You cannot change it later.',
     joinButton: "Let's go",
-    returningNote: 'Joined before? Type the same name and PIN. Your team is remembered.',
+    returningNote: 'Joined before? Type the same name and PIN. Your team is remembered, unless the admins ask everyone to pick again.',
     navHome: 'Home',
     navScores: 'Scores',
     navGames: 'Last Man',
@@ -86,26 +86,46 @@ const DEFAULT_SETTINGS = {
     lmsRolePlayer: 'You are a PLAYER',
     lmsRolePlayerNote: 'Survive to the end. Avoid attacking bad eggs: it costs you a life.',
     lmsRoleBad: 'You are a BAD EGG',
-    lmsRoleBadNote: 'You cannot be knocked out and you cannot win. Blend in and get others to attack you.',
+    lmsRoleBadNote: 'You cannot win. Blend in and get others to attack you: it backfires on them.',
     lmsLives: 'Your lives',
     lmsOut: 'You are out of this round.',
     lmsWaiting: 'Waiting for the moderator to start…',
     lmsAttack: 'Attack',
     lmsChatPlaceholder: 'Message the room',
     huntTitle: 'Treasure Hunt',
-    huntWaiting: 'The hunt has not started yet. Stay close to your team!',
+    huntTagline: 'Follow the clues. Scan the codes. Find your person.',
+    huntWaiting: 'The hunt has not started yet. Choose your {nav} and stay close to your team!',
     huntStartsIn: 'The hunt starts in',
-    huntClue: 'Your clue',
-    huntScan: 'Scan a code',
-    huntTypeCode: 'Type the code under the QR',
+    huntNoClues: 'The clues are still being hidden. Check back soon!',
+    huntClue: 'Clue {n} of {total}',
+    huntScan: 'Scan the QR code',
+    huntTypeCode: 'Or type the code under the QR',
     huntHint: 'Get a hint',
     huntHintConfirm: 'A hint costs your team {n} points. Use one?',
-    huntAnswer: 'Your answer',
-    huntWaitingAdmin: 'Do the task, then show an admin to unlock your next clue.',
-    huntFinished: 'Your team finished in place {place}!',
+    huntFound: 'Clue {n} found!',
+    huntAnswer: 'Password',
+    huntAnswerButton: 'Unlock',
+    huntLocked: 'Wrong password. Try again in',
+    huntNavNeeded: 'Your team needs a {nav}. Only one phone can scan, answer and use hints for the whole hunt.',
+    huntNavClaim: 'Be our {nav}',
+    huntNavYou: 'You are your team\'s {nav}',
+    huntNavOther: '{name} is your team\'s {nav}',
+    huntNavMove: 'Use this phone',
+    huntNavOtherPhone: 'You are the {nav}, but on another phone.',
+    huntWaitScan: 'Waiting for {name} to scan the code. Stick together!',
+    huntWaitAnswer: 'Waiting for {name} to type the password.',
+    huntDoneTitle: 'Finished! Go find your person',
+    huntDoneNote: 'Work out who your committee member is, snap a photo with them, then show it to the MC.',
+    huntFinalRiddle: 'Who are you looking for?',
     huntRace: 'The race',
-    huntFrozen: 'Frozen! You can scan again in',
+    huntRaceDone: 'Finished!',
     huntOver: 'The treasure hunt is over.',
+    huntPaused: 'The hunt is paused. Hold tight!',
+    teamTitle: 'Team {team}',
+    teamCount: '{n} players · {online} active now',
+    teamActive: 'Active now',
+    teamLastSeen: 'Last active {time}',
+    teamEmpty: 'No one has joined this team yet.',
   },
   // Home screen tiles. Order here = order on screen.
   tiles: [
@@ -125,9 +145,10 @@ const DEFAULT_SETTINGS = {
   lms: {
     enabled: true, playersCanCreate: true, playersCanSetRules: true, maxPlayers: 50, minPlayers: 3, chatGapSeconds: 2,
     defaults: { lives: 3, bad_eggs: 0, bad_ratio: 8, cooldown: 0, show_attacker: true, show_bad_count: true, chat: true,
-                ghost_chat: false, late_join: false, win_points: 50, kill_points: 0, backfire_points: 0, reveal_roles_at_end: true },
+                ghost_chat: false, late_join: false, win_points: 50, kill_points: 0, backfire_points: 0, reveal_roles_at_end: true, bad_lives: 0 },
   },
-  hunt: { enabled: true, placePoints: [100, 70, 50, 30], hintCost: 10, decoyFreezeSeconds: 120, stationPoints: 0, cameraScan: true },
+  hunt: { enabled: true, navigatorName: 'Navigator', hintCost: 10, wrongScanPenalty: 10, decoyPenalty: 10, wrongAnswerLockSeconds: 30, showRace: true, cameraScan: true },
+  teamPage: { onlineSeconds: 90 },
   admins: { max: 5 },
   adminUi: { quickPoints: [5, 10, 20, 50] },
 };
@@ -465,7 +486,7 @@ const App = {
     if (has('hunt') && s.hunt.enabled) tabs.push(['hunt', T('navHunt'), 'map']);
     if (has('schedule') && tabs.length < 5) tabs.push(['schedule', T('navSchedule'), 'clock']);
     $('#tabs').innerHTML = tabs.map(([id, label, icon]) => `<a href="#/${id}" class="tab ${this.view === id ? 'on' : ''}">${ICON(icon)}<span>${esc(label)}</span></a>`).join('');
-    $('#team-chip').innerHTML = team ? `<span class="dot" style="background:${esc(team.color)}"></span>${esc(team.name)}` : '';
+    $('#team-chip').innerHTML = team ? `<a href="#/team/${team.id}" aria-label="See Team ${esc(team.name)}"><span class="dot" style="background:${esc(team.color)}"></span>${esc(team.name)}</a>` : '';
     $('#drawer-list').innerHTML = [
       ...tabs.map(([id, label]) => `<a href="#/${id}" data-act="nav.close">${esc(label)}</a>`),
       ...(has('schedule') && !tabs.some((t) => t[0] === 'schedule') ? [`<a href="#/schedule" data-act="nav.close">${esc(T('navSchedule'))}</a>`] : []),
@@ -511,12 +532,12 @@ const Score = {
     const list = this.ranked(sb.totals), max = Math.max(1, ...list.map((t) => Math.abs(t.total)));
     return `${sb.frozen ? `<p class="notice">${esc(T('scoresFrozenSnapshot'))}</p>` : ''}
       <div class="board ${compact ? 'compact' : ''}">${list.map((t) => `
-        <div class="board-row ${App.me && App.me.team_id === t.team_id ? 'mine' : ''}" style="--c:${esc(t.team.color)};--ink:${inkFor(t.team.color)}">
+        <a href="#/team/${t.team_id}" class="board-row ${App.me && App.me.team_id === t.team_id ? 'mine' : ''}" style="--c:${esc(t.team.color)};--ink:${inkFor(t.team.color)}">
           <span class="board-rank">${t.rank === 1 && t.total > 0 ? ICON('crown') : t.rank}</span>
           <div class="board-bar"><div class="board-fill" style="width:${34 + (Math.max(0, t.total) / max) * 66}%"></div>
             <span class="board-name">${esc(t.team.name)}</span></div>
           <span class="board-total">${t.total}</span>
-        </div>`).join('')}</div>`;
+        </a>`).join('')}</div>`;
   },
 };
 
@@ -527,7 +548,7 @@ const VIEWS = {
       const tiles = s.tiles.filter((t) => t.show && (t.id !== 'lms' || s.lms.enabled) && (t.id !== 'hunt' || s.hunt.enabled));
       const tileIcon = { lms: 'sword', hunt: 'map', scores: 'trophy', schedule: 'clock' };
       return `<section class="hero">
-          <p class="eyebrow">${esc(T('homeTeamLine', { team: team ? team.name : '' }))}</p>
+          <p class="eyebrow"><a href="#/team/${team ? team.id : ''}" class="plain-link">${esc(T('homeTeamLine', { team: team ? team.name : '' }))}</a></p>
           <h1 class="h1">${esc(T('homeGreeting', { name: me.name || '' }))}</h1>
           <div class="stat-row" id="home-stats"></div>
         </section>
@@ -584,6 +605,32 @@ const VIEWS = {
         ${acts.length ? `<ol class="timeline">${acts.map((a) => `<li class="tl-${esc(a.status)}"><div class="tl-dot"></div><div class="card">
           <div class="card-head"><span class="tag tag-${esc(a.status)}">${esc(label[a.status] || a.status)}</span>${a.time ? `<small class="muted">${esc(a.time)}</small>` : ''}</div>
           <h2 class="h3">${esc(a.title)}</h2>${a.details ? `<div class="rich">${rich(a.details)}</div>` : ''}</div></li>`).join('')}</ol>` : `<p class="muted center">${esc(T('scheduleEmpty'))}</p>`}`;
+    },
+  },
+
+  team: {
+    render(params) {
+      const t = App.team(Number(params[0])) || App.myTeam();
+      if (!t) return '<p class="muted center">Team not found.</p>';
+      this.id = t.id;
+      return `<div class="team-hero" style="--c:${esc(t.color)};--ink:${inkFor(t.color)}"><p class="eyebrow">${App.me && App.me.team_id === t.id ? 'Your team' : 'Team'}</p>
+          <h1 class="h1">${esc(T('teamTitle', { team: t.name }))}</h1>${t.motto ? `<p>${esc(t.motto)}</p>` : ''}<p id="team-count" class="small"></p></div>
+        <div class="team-switch">${App.teams.map((x) => `<a href="#/team/${x.id}" class="${x.id === t.id ? 'on' : ''}" style="--c:${esc(x.color)}" aria-label="Team ${esc(x.name)}"><span class="dot" style="background:${esc(x.color)}"></span>${esc(x.name)}</a>`).join('')}</div>
+        <section class="card"><ul class="members" id="team-list"><li class="muted">Loading…</li></ul></section>`;
+    },
+    mounted() { Poll.every('team', () => 15, () => this.load()); },
+    unmount() { Poll.stop('team'); },
+    async load() {
+      const d = await DB.player.teamMembers(App.token, this.id);
+      App.offset = Date.parse(d.now) - Date.now();
+      const list = $('#team-list'); if (!list) return Poll.stop('team');
+      const online = d.members.filter((m) => m.online).length;
+      $('#team-count').textContent = T('teamCount', { n: d.members.length, online });
+      list.innerHTML = d.members.length ? d.members.map((m) => `<li class="${m.me ? 'me' : ''}">
+          <span class="presence ${m.online ? 'on' : ''}" aria-hidden="true"></span>
+          <span class="grow"><strong>${esc(m.name)}</strong>${m.me ? ' <small class="muted">(you)</small>' : ''}</span>
+          <small class="${m.online ? 'active-txt' : 'muted'}">${esc(m.online ? T('teamActive') : T('teamLastSeen', { time: timeAgo(m.last_seen) }))}</small></li>`).join('')
+        : `<li class="muted">${esc(T('teamEmpty'))}</li>`;
     },
   },
 

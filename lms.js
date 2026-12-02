@@ -21,6 +21,7 @@ const LMS = {
         <div class="field"><label class="field-label" for="r-lives">Lives each</label><input class="input" id="r-lives" name="lives" type="number" min="1" max="20" value="${d.lives}"/></div>
         <div class="field"><label class="field-label" for="r-bad">Bad eggs <small class="muted">(0 = automatic)</small></label><input class="input" id="r-bad" name="bad_eggs" type="number" min="0" max="20" value="${d.bad_eggs}"/></div>
         <div class="field"><label class="field-label" for="r-cd">Seconds between attacks</label><input class="input" id="r-cd" name="cooldown" type="number" min="0" max="300" value="${d.cooldown}"/></div>
+        <div class="field"><label class="field-label" for="r-blives">Bad eggs' lives <small class="muted">(0 = unlimited)</small></label><input class="input" id="r-blives" name="bad_lives" type="number" min="0" max="50" value="${d.bad_lives || 0}"/></div>
       </div>
       <label class="switch"><input type="checkbox" name="is_public" checked/> Show this room in the public list</label>
       <label class="switch"><input type="checkbox" name="chat" ${d.chat ? 'checked' : ''}/> Group chat on</label>
@@ -28,7 +29,7 @@ const LMS = {
   },
   readRules(form) {
     const n = (k) => Number(form[k].value);
-    return { lives: n('lives'), bad_eggs: n('bad_eggs'), cooldown: n('cooldown'), chat: form.chat.checked, show_attacker: form.show_attacker.checked };
+    return { lives: n('lives'), bad_eggs: n('bad_eggs'), cooldown: n('cooldown'), bad_lives: form.bad_lives ? n('bad_lives') : 0, chat: form.chat.checked, show_attacker: form.show_attacker.checked };
   },
 
   // ─── Room list ───────────────────────────────────────────────────────────
@@ -115,14 +116,15 @@ const LMS = {
   },
   rulesLine(rules) {
     if (!rules) return '';
-    return `${rules.lives} lives each · ${rules.bad_eggs > 0 ? rules.bad_eggs + ' bad egg(s)' : 'bad eggs: automatic'}${rules.cooldown > 0 ? ' · ' + rules.cooldown + 's between attacks' : ''}${rules.chat ? ' · chat on' : ''}`;
+    return `${rules.lives} lives each · ${rules.bad_eggs > 0 ? rules.bad_eggs + ' bad egg(s)' : 'bad eggs: automatic'} · bad eggs ${rules.bad_lives > 0 ? 'have ' + rules.bad_lives + ' lives' : 'cannot be knocked out'}${rules.cooldown > 0 ? ' · ' + rules.cooldown + 's between attacks' : ''}${rules.chat ? ' · chat on' : ''}`;
   },
   roleCard(me) {
     const bad = me.role === 'bad';
+    const badLives = Number((this.data && this.data.room.rules.bad_lives) || 0);
     if (!this.showRole) return `<button class="card role-card hidden-role" data-act="lms.role">Tap to see your role and lives</button>`;
     return `<button class="card role-card ${bad ? 'bad' : 'good'}" data-act="lms.role">
       <strong>${esc(bad ? T('lmsRoleBad') : T('lmsRolePlayer'))}</strong>
-      ${bad ? '<span>Unlimited lives</span>' : me.alive ? `<span class="hearts" aria-label="${me.lives} lives">${Array.from({ length: me.lives }, () => ICON('heart', 'ic heart')).join('')}</span>` : `<span>${esc(T('lmsOut'))}</span>`}
+      ${bad && !badLives ? '<span>Unlimited lives</span>' : me.alive ? `<span class="hearts" aria-label="${me.lives} lives">${Array.from({ length: me.lives }, () => ICON('heart', 'ic heart')).join('')}</span>` : `<span>${esc(T('lmsOut'))}</span>`}
       <small>Tap to hide</small></button>`;
   },
   targets(d) {

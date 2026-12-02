@@ -53,6 +53,18 @@ Do this straight away, before sharing the link:
 - **Appearance**, **Text & wording**, **Pages & home tiles**: anything you want to change.
 - **Danger zone**: clear your test points and players before the event.
 
+## The treasure hunt
+
+- **Admin → Treasure hunt** holds everything: clue steps (add, remove, reorder), and for every step one card per team with its clue, optional hint, question, password(s) and a private note of where its QR code is stuck. Also: each team's final riddle (who to snap with), decoy codes, and the hunt settings.
+- **Print all QR codes** makes a sheet with one code per step per team, plus the decoys. The small corner label (for example "Step 3 · Red") tells you where each one goes. Codes never change when you edit the wording, so you can print early.
+- **The Navigator:** each team picks one phone (the first member to tap "Be our Navigator"). Only that phone can scan, type passwords and use hints. Admins can change it under "Teams right now".
+- **Rules** (all changeable in Hunt settings): a wrong or decoy QR code costs points every time; a wrong password locks the team for 30 seconds; hints cost points. A code only works for its own team at its own step.
+- After the last password the team sees "Finished! Go find your person" and their final riddle. The hunt never awards points by itself: enter the winners in **Scores**.
+
+## Resetting test data
+
+**Admin → Danger zone**: delete all points, log everyone out, or log everyone out and let them re-pick their team colour. In **Players**, admins can change anyone's team or log out one person.
+
 ## Changing things after launch
 
 Almost everything is changed in the dashboard, with no code: wording, colours, fonts, logos, home tiles, info pages, points, game rules, polling speed, admins. Changes reach every phone within about 10 seconds.

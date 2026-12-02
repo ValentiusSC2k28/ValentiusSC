@@ -1,94 +1,187 @@
 /**
- * hunt.js — the treasure hunt screen: clue, scanning, challenge, hints, race.
- * Every team member sees the same team progress. The rules live in the
- * database (setup.sql → hh_hunt_*).
+ * hunt.js — the treasure hunt screen.
+ *
+ * Every team member sees the same clue, progress and race. Only the team's
+ * Navigator, on their Navigator phone, can scan, type passwords and use hints.
+ * All rules (order, penalties, the 30-second lock) are enforced in the database
+ * (setup.sql → hh_hunt_*). Admins write every clue, question and riddle in
+ * Admin → Treasure hunt.
  */
 
 const Hunt = {
-  data: null, scanner: null, tick: null,
+  data: null, scanner: null, tick: null, lastStep: null, lastStage: null,
+
+  nav() { return (this.data && this.data.nav_name) || Settings.get().hunt.navigatorName || 'Navigator'; },
+  canAct() { const n = this.data && this.data.navigator; return !!(n && n.is_me && n.this_phone); },
 
   async load() {
     const d = await DB.hunt.view(App.token);
     App.offset = Date.parse(d.now) - Date.now();
+    const moved = this.data && this.data.team_id === d.team_id && (d.step > this.lastStep || (d.done && this.lastStage !== 'done'));
     this.data = d;
+    if (moved) this.celebrate(d);
+    this.lastStep = d.step; this.lastStage = d.stage;
     const pending = LS.get('hh:pendingScan');
-    if (pending && d.started) { LS.del('hh:pendingScan'); await this.scan(pending); return; }
+    if (pending && d.started) {
+      LS.del('hh:pendingScan');
+      if (this.canAct()) { await this.scan(pending); return; }
+      toast(`Only your ${this.nav()} can scan codes for the team.`, 'info', 5000);
+    }
     this.draw();
+  },
+  celebrate(d) {
+    const team = App.team(d.team_id);
+    if (Settings.get().appearance.confetti) Confetti.burst([team ? team.color : '#fff', Settings.get().appearance.gold, '#ffffff']);
+    if (navigator.vibrate) navigator.vibrate([60, 40, 60]);
+    toast(d.done ? T('huntDoneTitle') : `Clue ${d.step + 1} unlocked!`, 'good', 4000);
   },
   async scan(code) {
     const res = await DB.hunt.scan(App.token, code);
     toast(res.message, res.ok ? 'good' : 'error', 5000);
     if (navigator.vibrate) navigator.vibrate(res.ok ? 60 : [80, 60, 80]);
-    const d = await DB.hunt.view(App.token); this.data = d; this.draw();
+    await this.load();
   },
+
+  // ─── Drawing ─────────────────────────────────────────────────────────────
   draw() {
     const d = this.data, box = $('#hunt'); if (!d || !box) return;
-    const s = Settings.get();
-    const state = d.state || {};
+    const state = d.state || {}, team = App.team(d.team_id), navName = this.nav();
+    const typing = document.activeElement && box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+    if (typing) { const r = $('#hunt-race'); if (r) r.innerHTML = this.race(d); const t = $('#hunt-trail'); if (t) t.innerHTML = this.trail(d); return; }
+
     let main = '';
     const left = (iso) => Math.max(0, Math.ceil((Date.parse(iso) - App.serverNow()) / 1000));
-    const mmss = (n) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
-
-    if (state.status === 'ended' || (state.ends_at && left(state.ends_at) === 0 && state.status === 'live')) {
-      main = `<section class="card center"><p class="big-wait">${esc(T('huntOver'))}</p>${d.finished ? `<p>${esc(T('huntFinished', { place: ordinal(d.place) }))}</p>` : ''}</section>`;
+    if (state.status === 'ended') {
+      main = `<section class="card center hunt-card">${ICON('crown', 'ic big')}<p class="big-wait">${esc(T('huntOver'))}</p></section>`;
+    } else if (state.status === 'paused') {
+      main = `<section class="card center hunt-card"><p class="big-wait">${esc(T('huntPaused'))}</p></section>`;
     } else if (!d.started) {
       main = state.status === 'live' && state.starts_at
-        ? `<section class="card center"><p class="eyebrow">${esc(T('huntStartsIn'))}</p><p class="countdown" data-until="${esc(state.starts_at)}">${mmss(left(state.starts_at))}</p></section>`
-        : `<section class="card center">${ICON('map', 'ic big')}<p class="big-wait">${esc(T('huntWaiting'))}</p></section>`;
-    } else if (d.finished) {
-      main = `<section class="card center win-card">${ICON('crown', 'ic big')}<h2 class="h2">${esc(T('huntFinished', { place: ordinal(d.place) }))}</h2></section>`;
-    } else if (!d.station) {
-      main = `<p class="notice">Your team has no route yet. Ask an admin.</p>`;
+        ? `<section class="card center hunt-card"><p class="eyebrow">${esc(T('huntStartsIn'))}</p><p class="countdown" data-until="${esc(state.starts_at)}">${this.mmss(left(state.starts_at))}</p></section>`
+        : `<section class="card center hunt-card">${ICON('map', 'ic big')}<p class="big-wait">${esc(T('huntWaiting', { nav: navName }))}</p></section>`;
+    } else if (!d.total) {
+      main = `<section class="card center hunt-card"><p class="big-wait">${esc(T('huntNoClues'))}</p></section>`;
+    } else if (d.done) {
+      main = this.finalCard(d);
+    } else if (d.stage === 'question') {
+      main = this.questionCard(d);
     } else {
-      const st = d.station;
-      const frozen = d.frozen_until && left(d.frozen_until) > 0;
-      main = `<section class="card clue-card">
-          <div class="card-head"><span class="tag">Station ${d.step + 1} of ${d.total}</span>${state.ends_at ? `<small class="muted">Ends in <span class="countdown-inline" data-until="${esc(state.ends_at)}">${mmss(left(state.ends_at))}</span></small>` : ''}</div>
-          <p class="eyebrow">${esc(T('huntClue'))}</p><div class="clue rich">${rich(st.clue || '…')}</div>
-          ${st.hint ? `<p class="hint-box"><strong>Hint:</strong> ${esc(st.hint)}</p>` : st.has_hint && d.stage === 'find' ? `<button class="btn btn-ghost small" data-act="hunt.hint">${esc(T('huntHint'))} (−${d.hint_cost})</button>` : ''}
-        </section>`;
-      if (frozen) {
-        main += `<section class="card center frozen-card"><p>${esc(T('huntFrozen'))}</p><p class="countdown" data-until="${esc(d.frozen_until)}">${mmss(left(d.frozen_until))}</p></section>`;
-      } else if (d.stage === 'find') {
-        main += `<section class="card">
-          ${s.hunt.cameraScan ? `<button class="btn btn-gold btn-block btn-big" data-act="hunt.camera">${ICON('qr')} ${esc(T('huntScan'))}</button>` : ''}
-          <form class="inline-form" data-submit="hunt.code"><label class="sr" for="h-code">${esc(T('huntTypeCode'))}</label>
-            <input class="input code-in" id="h-code" name="code" maxlength="24" placeholder="${esc(T('huntTypeCode'))}" autocomplete="off" autocapitalize="characters"/>
-            <button class="btn btn-primary">Go</button></form>
-          <p class="muted small">Your phone camera works too: point it at the code and open the link.</p></section>`;
-      } else if (d.stage === 'challenge') {
-        main += `<section class="card"><p class="eyebrow">You found ${esc(st.name || 'the station')}!</p><div class="rich">${rich(st.challenge || 'Answer to unlock the next clue.')}</div>
-          <form class="inline-form" data-submit="hunt.answer"><label class="sr" for="h-ans">${esc(T('huntAnswer'))}</label>
-            <input class="input" id="h-ans" name="answer" placeholder="${esc(T('huntAnswer'))}" autocomplete="off"/><button class="btn btn-gold">Check</button></form></section>`;
-      } else if (d.stage === 'waiting') {
-        main += `<section class="card"><p class="eyebrow">You found ${esc(st.name || 'the station')}!</p><div class="rich">${rich(st.challenge || '')}</div><p class="notice">${esc(T('huntWaitingAdmin'))}</p></section>`;
-      }
-      if (d.message) main += `<p class="muted small center">${esc(d.message)}</p>`;
+      main = this.clueCard(d);
     }
-    const race = `<section class="card"><h2 class="h3">${esc(T('huntRace'))}</h2><div class="race">${(d.race || []).map((r) => { const t = App.team(r.team_id); if (!t) return ''; const pct = r.total ? (r.step / r.total) * 100 : 0; return `
-      <div class="race-row ${r.team_id === d.team_id ? 'mine' : ''}" style="--c:${esc(t.color)}"><span class="grow">${esc(t.name)}${r.place ? ' · ' + ordinal(r.place) : ''}</span><span>${r.step}/${r.total}</span>
-      <div class="race-track"><div class="race-fill" style="width:${pct}%"></div></div></div>`; }).join('')}</div></section>`;
-    // Keep what someone is typing
-    const typing = document.activeElement && box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
-    if (typing) { const r = $('#hunt-race'); if (r) r.innerHTML = race; return; }
-    box.innerHTML = `<h1 class="h1 page-title">${esc(T('huntTitle'))}</h1>${main}<div id="hunt-race">${race}</div>`;
+    if (d.message && d.started) main += `<p class="hunt-msg">${esc(d.message)}</p>`;
+
+    box.innerHTML = `<header class="hunt-hero" style="--c:${esc(team ? team.color : '#fff')}">
+        <div class="compass" aria-hidden="true">${ICON('compass', 'ic')}</div>
+        <div><h1 class="h1">${esc(T('huntTitle'))}</h1><p class="small">${esc(T('huntTagline'))}</p></div></header>
+      ${this.navBanner(d)}
+      <div id="hunt-trail">${this.trail(d)}</div>
+      ${main}
+      <div id="hunt-race">${this.race(d)}</div>`;
     this.countdowns();
+  },
+  mmss(n) { return `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`; },
+
+  navBanner(d) {
+    const n = d.navigator, nav = this.nav();
+    if (!n) return `<section class="nav-banner need"><div class="grow"><strong>${esc(T('huntNavNeeded', { nav }))}</strong></div>
+      <button class="btn btn-gold" data-act="hunt.claim">${ICON('compass')} ${esc(T('huntNavClaim', { nav }))}</button></section>`;
+    if (n.is_me && n.this_phone) return `<section class="nav-banner me">${ICON('compass')}<strong>${esc(T('huntNavYou', { nav }))}</strong></section>`;
+    if (n.is_me) return `<section class="nav-banner need"><div class="grow">${esc(T('huntNavOtherPhone', { nav }))}</div>
+      <button class="btn btn-gold small" data-act="hunt.claim">${esc(T('huntNavMove'))}</button></section>`;
+    return `<section class="nav-banner">${ICON('compass')}<span>${esc(T('huntNavOther', { name: n.name, nav }))}</span></section>`;
+  },
+
+  trail(d) {
+    if (!d.total) return '';
+    const team = App.team(d.team_id);
+    const dots = Array.from({ length: d.total }, (_, i) => {
+      const cls = i < d.step || d.done ? 'done' : i === d.step && d.started ? 'now' : '';
+      return `<span class="trail-dot ${cls}" title="Clue ${i + 1}">${i < d.step || d.done ? '✓' : i + 1}</span>`;
+    }).join('<span class="trail-line"></span>');
+    return `<div class="trail" style="--c:${esc(team ? team.color : '#FFC414')}" aria-label="${d.step} of ${d.total} clues found">${dots}<span class="trail-line"></span><span class="trail-dot chest ${d.done ? 'now' : ''}" title="Find your person">${ICON('crown', 'ic')}</span></div>`;
+  },
+
+  hintBlock(c, hint, hasHint) {
+    if (hint) return `<p class="hint-box"><strong>Hint:</strong> ${esc(hint)}</p>`;
+    if (hasHint && this.canAct()) return `<button class="btn btn-ghost small hint-btn" data-act="hunt.hint">${esc(T('huntHint'))} (−${esc(this.data.hint_cost)} pts)</button>`;
+    return '';
+  },
+  clueCard(d) {
+    const c = d.clue || {}, n = d.navigator;
+    let actions;
+    if (this.canAct()) {
+      actions = `${Settings.get().hunt.cameraScan ? `<button class="btn btn-gold btn-block btn-big" data-act="hunt.camera">${ICON('qr')} ${esc(T('huntScan'))}</button>` : ''}
+        <form class="inline-form" data-submit="hunt.code"><label class="sr" for="h-code">${esc(T('huntTypeCode'))}</label>
+          <input class="input code-in" id="h-code" name="code" maxlength="40" placeholder="${esc(T('huntTypeCode'))}" autocomplete="off" autocapitalize="characters"/>
+          <button class="btn btn-primary">Go</button></form>
+        <p class="muted small">Your phone's normal camera works too: point it at the code and open the link.</p>`;
+    } else {
+      actions = `<p class="notice">${esc(n ? T('huntWaitScan', { name: n.name }) : T('huntNavNeeded', { nav: this.nav() }))}</p>`;
+    }
+    return `<section class="parchment">
+        <p class="parch-label">${esc(T('huntClue', { n: d.step + 1, total: d.total }))}</p>
+        <div class="clue rich">${rich(c.text || '…')}</div>
+        ${this.hintBlock(c, c.hint, c.has_hint)}
+      </section>
+      <section class="card">${actions}</section>`;
+  },
+  questionCard(d) {
+    const c = d.clue || {}, n = d.navigator;
+    const locked = d.locked_until && Date.parse(d.locked_until) > App.serverNow();
+    const lockLine = locked ? `<p class="lock-line">${esc(T('huntLocked'))} <span data-until="${esc(d.locked_until)}">${this.mmss(Math.ceil((Date.parse(d.locked_until) - App.serverNow()) / 1000))}</span></p>` : '';
+    const form = this.canAct()
+      ? `<form class="inline-form" data-submit="hunt.answer"><label class="sr" for="h-ans">${esc(T('huntAnswer'))}</label>
+          <input class="input" id="h-ans" name="answer" placeholder="${esc(T('huntAnswer'))}" autocomplete="off" ${locked ? 'disabled' : ''}/>
+          <button class="btn btn-gold" ${locked ? 'disabled' : ''}>${esc(T('huntAnswerButton'))}</button></form>`
+      : `<p class="notice">${esc(T('huntWaitAnswer', { name: n ? n.name : this.nav() }))}</p>`;
+    return `<section class="parchment found">
+        <p class="parch-label">${esc(T('huntFound', { n: d.step + 1 }))}</p>
+        <div class="clue rich">${rich(c.question || 'Type the password to unlock your next clue.')}</div>
+        ${lockLine}${form}
+      </section>`;
+  },
+  finalCard(d) {
+    const f = d.final || {};
+    return `<section class="card center done-card">${ICON('crown', 'ic huge')}<h2 class="h1">${esc(T('huntDoneTitle'))}</h2><p>${esc(T('huntDoneNote'))}</p></section>
+      <section class="parchment">
+        <p class="parch-label">${esc(T('huntFinalRiddle'))}</p>
+        <div class="clue rich">${rich(f.riddle || '…')}</div>
+        ${this.hintBlock(f, f.hint, f.has_hint)}
+      </section>`;
+  },
+  race(d) {
+    if (!d.race) return '';
+    return `<section class="card"><h2 class="h3">${esc(T('huntRace'))}</h2><div class="race">${d.race.map((r) => {
+      const t = App.team(r.team_id); if (!t) return '';
+      const pct = r.total ? (r.step / r.total) * 100 : 0;
+      return `<div class="race-row ${r.team_id === d.team_id ? 'mine' : ''}" style="--c:${esc(t.color)}"><span class="grow">${esc(t.name)}</span>
+        <span>${r.done ? `<span class="tag tag-live">${esc(T('huntRaceDone'))}</span>` : `${r.step}/${r.total}`}</span>
+        <div class="race-track"><div class="race-fill" style="width:${r.done ? 100 : pct}%"></div></div></div>`;
+    }).join('')}</div></section>`;
   },
   countdowns() {
     clearInterval(this.tick);
     this.tick = setInterval(() => {
-      const els = $$('[data-until]'); if (!els.length) return clearInterval(this.tick);
-      els.forEach((el) => { const n = Math.max(0, Math.ceil((Date.parse(el.dataset.until) - App.serverNow()) / 1000)); el.textContent = `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`; if (n === 0) Hunt.load().catch(() => {}); });
+      const els = $$('#hunt [data-until]'); if (!els.length) return clearInterval(this.tick);
+      els.forEach((el) => {
+        const n = Math.max(0, Math.ceil((Date.parse(el.dataset.until) - App.serverNow()) / 1000));
+        el.textContent = this.mmss(n);
+        if (n === 0 && !el.dataset.fired) { el.dataset.fired = '1'; Hunt.load().catch(() => {}); }
+      });
     }, 1000);
   },
+
+  // ─── Camera scanner ──────────────────────────────────────────────────────
   async camera() {
     if (!window.Html5Qrcode) {
       await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js'; s.onload = res; s.onerror = () => rej(new Error('Could not load the scanner. Use your phone camera or type the code.')); document.head.appendChild(s); });
     }
     modal(`<h2 class="h2">${esc(T('huntScan'))}</h2><div id="qr-reader" class="qr-reader"></div><div class="btn-row end"><button class="btn btn-ghost" data-act="hunt.cameraClose">Close</button></div>`);
     this.scanner = new Html5Qrcode('qr-reader');
+    let busy = false;
     try {
       await this.scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 230 }, async (text) => {
+        if (busy) return; busy = true;
         await this.stopCamera(); closeModal();
         guard(null, () => this.scan(text));
       });
@@ -97,16 +190,27 @@ const Hunt = {
   async stopCamera() { if (this.scanner) { try { await this.scanner.stop(); } catch (_) {} this.scanner = null; } },
 };
 
+ICONS.compass = '<circle cx="12" cy="12" r="9"/><path d="M15.5 8.5l-2 5-5 2 2-5z"/>';
+
 VIEWS.hunt = {
   keepOnSettings: true,
-  render() { return '<div id="hunt"><div class="skeleton"></div></div>'; },
-  mounted() { Poll.every('hunt', () => Settings.get().poll.hunt, () => Hunt.load()); },
+  render() { return '<div id="hunt" class="hunt"><div class="skeleton"></div></div>'; },
+  mounted() { Hunt.lastStep = null; Hunt.data = null; Poll.every('hunt', () => Settings.get().poll.hunt, () => Hunt.load()); },
   unmount() { Poll.stop('hunt'); clearInterval(Hunt.tick); Hunt.stopCamera(); },
 };
 
 Object.assign(ACTIONS, {
   'hunt.camera': (el) => guard(el, () => Hunt.camera()),
   'hunt.cameraClose': () => { Hunt.stopCamera(); closeModal(); },
+  'hunt.claim': async (el) => {
+    const nav = Hunt.nav();
+    const moving = Hunt.data && Hunt.data.navigator && Hunt.data.navigator.is_me;
+    const ok = await confirmBox(moving
+      ? `Move your ${nav} role to this phone? Your other phone will stop working for the hunt.`
+      : `Become your team's ${nav}? Only this phone will be able to scan codes, type passwords and use hints for the whole hunt.`, moving ? 'Use this phone' : `Yes, I'm the ${nav}`);
+    if (!ok) return;
+    guard(el, async () => { const r = await DB.hunt.claim(App.token); toast(r.message, 'good', 5000); await Hunt.load(); });
+  },
   'hunt.hint': async (el) => {
     if (!(await confirmBox(T('huntHintConfirm', { n: Hunt.data.hint_cost }), 'Use a hint'))) return;
     guard(el, async () => { await DB.hunt.hint(App.token); await Hunt.load(); });
@@ -118,7 +222,8 @@ Object.assign(SUBMITS, {
     const v = form.answer.value.trim(); if (!v) return;
     const res = await DB.hunt.answer(App.token, v);
     toast(res.message, res.ok ? 'good' : 'error', 4000);
-    if (res.ok) { form.answer.value = ''; document.activeElement.blur(); }
+    if (!res.ok && navigator.vibrate) navigator.vibrate([80, 60, 80]);
+    form.answer.value = ''; document.activeElement.blur();
     await Hunt.load();
   }),
 });
