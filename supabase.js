@@ -56,6 +56,8 @@ const DB = (() => {
     signOut: (token) => rpc('hh_signout', { p_token: token }).catch(() => {}),
     poll: (token, sinceAnn) => rpc('hh_poll', { p_token: token || null, p_since_ann: sinceAnn || 0 }),
     teamMembers: (token, team) => rpc('hh_team_members', { p_token: token, p_team: team }),
+    profile: (token) => rpc('hh_profile', { p_token: token }),
+    updateProfile: (token, name, pinOld, pinNew) => rpc('hh_profile_update', { p_token: token, p_name: name || '', p_pin_old: pinOld || '', p_pin_new: pinNew || '' }),
   };
 
   // ═══ PUBLIC READS ═════════════════════════════════════════════════════════
@@ -85,6 +87,10 @@ const DB = (() => {
     attack: (t, code, target) => rpc('hh_room_attack', { p_token: t, p_code: code, p_target: target }),
     poll: (t, code, sinceEvent, sinceChat) => rpc('hh_room_poll', { p_token: t, p_code: code, p_since_event: sinceEvent || 0, p_since_chat: sinceChat || 0 }),
     chat: (t, code, body) => rpc('hh_chat_send', { p_token: t, p_code: code, p_body: body }),
+    nick: (t, code, nick) => rpc('hh_room_nick', { p_token: t, p_code: code, p_nick: nick }),
+    ability: (t, code, pick) => rpc('hh_room_ability', { p_token: t, p_code: code, p_pick: pick }),
+    investigate: (t, code, target) => rpc('hh_room_investigate', { p_token: t, p_code: code, p_target: target }),
+    trade: (t, code) => rpc('hh_room_trade', { p_token: t, p_code: code }),
   };
 
   // ═══ TREASURE HUNT ════════════════════════════════════════════════════════

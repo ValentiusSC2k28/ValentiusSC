@@ -149,6 +149,46 @@ create table if not exists hh_chat (
 );
 create index if not exists hh_chat_room on hh_chat(room_id, id);
 
+-- v4 Last Man Standing: tokens, timed rounds, abilities, nicknames, private notes
+alter table hh_rooms add column if not exists turn int not null default 0;              -- timed round inside the current game
+alter table hh_rooms add column if not exists turn_ends_at timestamptz;
+alter table hh_rooms add column if not exists turn_regulars int not null default 0;     -- regular players standing when the round began
+alter table hh_rooms add column if not exists start_tokens int not null default 0;
+alter table hh_room_players add column if not exists nickname text not null default '';
+alter table hh_room_players add column if not exists tokens int not null default 0;
+alter table hh_room_players add column if not exists offer text[] not null default '{}';  -- 2 abilities dealt this round
+alter table hh_room_players add column if not exists ability text;                        -- the one picked this round
+alter table hh_room_players add column if not exists shield boolean not null default false;
+alter table hh_room_players add column if not exists redirect boolean not null default false;
+alter table hh_room_players add column if not exists attacked_turn boolean not null default false;
+alter table hh_room_players add column if not exists investigated uuid;
+alter table hh_room_players add column if not exists investigate_at timestamptz;
+alter table hh_room_players add column if not exists attacks int not null default 0;
+alter table hh_room_players add column if not exists hits int not null default 0;
+alter table hh_room_players add column if not exists bounced int not null default 0;
+alter table hh_room_players add column if not exists trades int not null default 0;
+alter table hh_room_players add column if not exists abilities_used int not null default 0;
+alter table hh_room_players add column if not exists place int;
+alter table hh_room_events add column if not exists player_id uuid references hh_players(id) on delete cascade;  -- null = everyone, set = only that player
+
+-- One row per player per finished game, for profiles
+create table if not exists hh_lms_results (
+  id bigserial primary key,
+  room_id int references hh_rooms(id) on delete set null,
+  room_name text not null default '',
+  game_no int not null default 1,
+  player_id uuid not null references hh_players(id) on delete cascade,
+  nickname text not null default '',
+  role text not null default 'player',
+  place int,
+  won boolean not null default false,
+  attacks int not null default 0,
+  hits int not null default 0,
+  kills int not null default 0,
+  created_at timestamptz not null default now()
+);
+create index if not exists hh_lms_results_player on hh_lms_results(player_id);
+
 -- Old (v1) treasure hunt objects, replaced by the v2 tables below
 drop function if exists hh_hunt_row(int);
 drop function if exists hh_hunt_advance(int, uuid);
@@ -606,7 +646,7 @@ begin
   elsif p_what = 'rooms' then delete from hh_rooms where true;
   elsif p_what = 'hunt' then
     update hh_hunt_teams set step = 0, stage = 'find', hint_shown = false, hints_used = 0, wrong_scans = 0, locked_until = null,
-      navigator_player = null, navigator_session = null, finished_at = null, last_message = '', code_id = null, last_wrong = '', updated_at = now();
+      navigator_player = null, navigator_session = null, finished_at = null, last_message = '', code_id = null, last_wrong = '', updated_at = now() where true;
     update hh_hunt_codes set claimed_by = null, claimed_at = null where true;
     delete from hh_hunt_appeals where true;
     delete from hh_state where key = 'hunt';
@@ -624,13 +664,22 @@ begin
   insert into hh_audit(actor, action, target) values ((select email from hh_admins where user_id = auth.uid()), 'reset', p_what);
 end $$;
 
--- ─── LAST MAN STANDING ──────────────────────────────────────────────────────
+drop function if exists hh_room_finish(int);
+
+-- ─── LAST MAN STANDING (v4) ─────────────────────────────────────────────────
+-- Everyone has attack tokens (1 token = 1 life off someone). Rounds are timed; each
+-- round gives +1 token and deals every regular player 2 of Shield / Redirect /
+-- Supply drop to pick 1 from. Attacking a bad egg or a Redirect bounces back, and the
+-- attacker cannot tell which. Other players' lives are never shown. The feed names
+-- whoever is on the receiving end and calls the doer "someone".
 create or replace function hh_lms_rules(p_rules jsonb) returns jsonb
 language sql stable security definer set search_path = public as $$
-  select jsonb_build_object('lives', 3, 'bad_eggs', 0, 'bad_ratio', 8, 'cooldown', 0, 'show_attacker', true,
+  select jsonb_build_object('lives', 3, 'bad_eggs', 0, 'bad_ratio', 8, 'cooldown', 0,
                             'show_bad_count', true, 'chat', true, 'ghost_chat', false, 'late_join', false,
                             'win_points', 50, 'kill_points', 0, 'backfire_points', 0, 'reveal_roles_at_end', true,
-                            'bad_lives', 0)
+                            'bad_lives', 0, 'round_seconds', 60, 'tokens_start', 0, 'tokens_min', 4, 'tokens_max', 10,
+                            'tokens_per_round', 1, 'trade_cost', 3, 'supply_tokens', 2, 'investigate_delay', 60,
+                            'abilities', true, 'no_hiding', true, 'no_hiding_at', 3, 'nicknames', false)
          || coalesce(hh_cfg() #> '{lms,defaults}', '{}'::jsonb)
          || coalesce(p_rules, '{}'::jsonb);
 $$;
@@ -647,10 +696,145 @@ begin
   return c;
 end $$;
 
+-- Public feed line (p_player null) or a private note for one player
 create or replace function hh_room_event(p_room int, p_kind text, p_body text) returns void
 language sql security definer set search_path = public as $$
   insert into hh_room_events(room_id, kind, body) values (p_room, p_kind, p_body);
 $$;
+create or replace function hh_room_note(p_room int, p_player uuid, p_kind text, p_body text) returns void
+language sql security definer set search_path = public as $$
+  insert into hh_room_events(room_id, kind, body, player_id) values (p_room, p_kind, p_body, p_player);
+$$;
+
+-- The name shown inside a room: the nickname when the room uses nicknames
+create or replace function hh_rp_name(p_room int, p_player uuid) returns text
+language sql stable security definer set search_path = public as $$
+  select case when coalesce((r.rules->>'nicknames')::boolean, false) and rp.nickname <> '' then rp.nickname else p.name end
+    from hh_room_players rp join hh_players p on p.id = rp.player_id join hh_rooms r on r.id = rp.room_id
+   where rp.room_id = p_room and rp.player_id = p_player;
+$$;
+
+create or replace function hh_lms_start_tokens(p_rules jsonb, p_players int) returns int
+language sql immutable set search_path = public as $$
+  select case when coalesce((p_rules->>'tokens_start')::int, 0) > 0 then (p_rules->>'tokens_start')::int
+              else least(greatest(ceil(p_players / 2.0)::int, coalesce((p_rules->>'tokens_min')::int, 4)), coalesce((p_rules->>'tokens_max')::int, 10)) end;
+$$;
+
+-- Knock a player out
+create or replace function hh_room_ko(p_room int, p_player uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  update hh_room_players set alive = false, lives = 0, eliminated_at = now(), shield = false, redirect = false
+   where room_id = p_room and player_id = p_player and alive;
+  if found then
+    perform hh_room_event(p_room, 'out', hh_rp_name(p_room, p_player) || ' is out!');
+    perform hh_room_note(p_room, p_player, 'me-bad', 'You are out of this game. You can keep watching.');
+  end if;
+end $$;
+
+-- Ends the game when one regular player (or none) is left. Records results for profiles.
+create or replace function hh_room_end_game(p_room int, p_force boolean default false) returns void
+language plpgsql security definer set search_path = public as $$
+declare r hh_rooms; n int; w uuid; wteam int;
+begin
+  select * into r from hh_rooms where id = p_room;
+  if r.status <> 'live' then return; end if;
+  select count(*) into n from hh_room_players where room_id = p_room and role = 'player' and alive;
+  if n > 1 and not p_force then return; end if;
+  if n = 1 then
+    select rp.player_id, p.team_id into w, wteam from hh_room_players rp join hh_players p on p.id = rp.player_id
+     where rp.room_id = p_room and rp.role = 'player' and rp.alive limit 1;
+  end if;
+  update hh_rooms set status = 'ended', ended_at = now(), winner_player_id = w, turn_ends_at = null where id = p_room;
+  -- Places: the winner first, then everyone else by how long they lasted
+  with ordered as (
+    select player_id, row_number() over (order by (player_id = w) desc nulls last, alive desc, eliminated_at desc nulls first) as pl
+      from hh_room_players where room_id = p_room and role = 'player')
+  update hh_room_players rp set place = o.pl from ordered o where rp.room_id = p_room and rp.player_id = o.player_id;
+  insert into hh_lms_results(room_id, room_name, game_no, player_id, nickname, role, place, won, attacks, hits, kills)
+  select p_room, r.name, r.round, rp.player_id, rp.nickname, rp.role, rp.place, rp.player_id = w, rp.attacks, rp.hits, rp.kills
+    from hh_room_players rp where rp.room_id = p_room;
+  if w is not null then
+    perform hh_room_event(p_room, 'win', hh_rp_name(p_room, w) || ' is the last one standing and wins!');
+    perform hh_add_points(wteam, w, coalesce((r.rules->>'win_points')::int, 0), 'Last Man Standing winner', 'Last Man Standing', 'lms');
+  elsif not p_force then
+    perform hh_room_event(p_room, 'win', 'Nobody is left standing. No winner this game.');
+  end if;
+end $$;
+
+-- Starts a new timed round: +tokens, fresh abilities, no-hiding warning
+create or replace function hh_room_new_turn(p_room int, p_prev_end timestamptz, p_first boolean) returns void
+language plpgsql security definer set search_path = public as $$
+declare r hh_rooms; v_secs int; v_regs int; v_end timestamptz; v_per int; v_hide int; v_msg text;
+begin
+  select * into r from hh_rooms where id = p_room;
+  v_secs := least(greatest(coalesce((r.rules->>'round_seconds')::int, 60), 15), 600);
+  v_end := case when p_prev_end is not null and p_prev_end + make_interval(secs => v_secs) > now() then p_prev_end + make_interval(secs => v_secs)
+                else now() + make_interval(secs => v_secs) end;
+  select count(*) into v_regs from hh_room_players where room_id = p_room and role = 'player' and alive;
+  update hh_rooms set turn = case when p_first then 1 else turn + 1 end, turn_ends_at = v_end, turn_regulars = v_regs where id = p_room
+  returning * into r;
+  v_per := greatest(coalesce((r.rules->>'tokens_per_round')::int, 1), 0);
+  if not p_first and v_per > 0 then
+    update hh_room_players set tokens = tokens + v_per where room_id = p_room and alive;
+  end if;
+  update hh_room_players rp set ability = null, shield = false, redirect = false, attacked_turn = false,
+         offer = case when coalesce((r.rules->>'abilities')::boolean, true) and rp.role = 'player' and rp.alive
+                      then (select array_agg(x) from (select x from unnest(array['shield', 'redirect', 'supply']) x
+                                                       where rp.player_id is not null order by random() limit 2) s)
+                      else '{}' end
+   where rp.room_id = p_room;
+  v_hide := coalesce((r.rules->>'no_hiding_at')::int, 3);
+  v_msg := 'Round ' || r.turn || ' (' || v_secs || 's).' || case when not p_first and v_per > 0 then ' Everyone gets +' || v_per || ' token' || case when v_per = 1 then '' else 's' end || '.' else '' end;
+  if coalesce((r.rules->>'no_hiding')::boolean, true) and v_regs between 2 and v_hide then
+    v_msg := v_msg || ' Only ' || v_regs || ' left: NO HIDING! Attack this round or lose a life.';
+  end if;
+  perform hh_room_event(p_room, 'round', v_msg);
+end $$;
+
+-- Ends the current round: the no-hiding rule, then clears this round's abilities
+create or replace function hh_room_end_turn(p_room int) returns void
+language plpgsql security definer set search_path = public as $$
+declare r hh_rooms; v_spare uuid; x record;
+begin
+  select * into r from hh_rooms where id = p_room;
+  if coalesce((r.rules->>'no_hiding')::boolean, true) and r.turn_regulars between 2 and coalesce((r.rules->>'no_hiding_at')::int, 3)
+     and exists (select 1 from hh_room_players where room_id = p_room and role = 'player' and alive and not attacked_turn) then
+    -- If the rule would knock out every regular player still standing, the one who attacked most recently survives
+    if not exists (select 1 from hh_room_players where room_id = p_room and role = 'player' and alive and (attacked_turn or lives > 1)) then
+      select player_id into v_spare from hh_room_players where room_id = p_room and role = 'player' and alive
+       order by last_attack_at desc nulls last, random() limit 1;
+    end if;
+    for x in select player_id from hh_room_players where room_id = p_room and role = 'player' and alive and not attacked_turn
+              and player_id is distinct from v_spare loop
+      update hh_room_players set lives = lives - 1 where room_id = p_room and player_id = x.player_id;
+      perform hh_room_event(p_room, 'hide', hh_rp_name(p_room, x.player_id) || ' did not attack and lost a life.');
+      perform hh_room_note(p_room, x.player_id, 'me-bad', 'You did not attack this round: −1 life.');
+      if (select lives from hh_room_players where room_id = p_room and player_id = x.player_id) <= 0 then
+        perform hh_room_ko(p_room, x.player_id);
+      end if;
+    end loop;
+    if v_spare is not null then
+      perform hh_room_note(p_room, v_spare, 'me', 'You did not attack, but you attacked most recently, so you survive.');
+    end if;
+    perform hh_room_end_game(p_room);
+  end if;
+  update hh_room_players set shield = false, redirect = false, ability = null, offer = '{}', attacked_turn = false where room_id = p_room;
+end $$;
+
+-- Moves the game on when a round's time is up. Every room action and poll calls this.
+create or replace function hh_room_tick(p_room int) returns void
+language plpgsql security definer set search_path = public as $$
+declare r hh_rooms;
+begin
+  select * into r from hh_rooms where id = p_room;
+  if r.status <> 'live' or r.turn_ends_at is null or r.turn_ends_at > now() then return; end if;
+  select * into r from hh_rooms where id = p_room for update;
+  if r.status <> 'live' or r.turn_ends_at is null or r.turn_ends_at > now() then return; end if;
+  perform hh_room_end_turn(p_room);
+  select * into r from hh_rooms where id = p_room;
+  if r.status = 'live' then perform hh_room_new_turn(p_room, r.turn_ends_at, false); end if;
+end $$;
 
 -- Creates a room. p_token null = an admin creating it (no host).
 create or replace function hh_room_create(p_token text, p_name text, p_public boolean, p_max int, p_rules jsonb)
@@ -674,7 +858,8 @@ begin
     delete from hh_room_players rp using hh_rooms x where x.id = rp.room_id and rp.player_id = me.id and x.status = 'lobby';
     insert into hh_room_players(room_id, player_id) values (r.id, me.id);
   end if;
-  perform hh_room_event(r.id, 'info', 'Room created' || coalesce(' by ' || me.name, '') || '.');
+  perform hh_room_event(r.id, 'info', 'Room created' || coalesce(' by ' || me.name, '') || '.' ||
+    case when coalesce((v_rules->>'nicknames')::boolean, false) then ' Nicknames are on: choose yours before the game starts.' else '' end);
   return jsonb_build_object('code', r.code);
 end $$;
 
@@ -685,6 +870,7 @@ begin
   me := hh_me(p_token);
   return (select coalesce(jsonb_agg(jsonb_build_object('code', r.code, 'name', r.name, 'status', r.status, 'is_public', r.is_public,
             'max', r.max_players, 'host', (select name from hh_players where id = r.host_player_id),
+            'nicknames', coalesce((r.rules->>'nicknames')::boolean, false),
             'count', (select count(*) from hh_room_players rp where rp.room_id = r.id),
             'mine', exists (select 1 from hh_room_players rp where rp.room_id = r.id and rp.player_id = me.id)) order by r.id desc), '[]'::jsonb)
             from hh_rooms r
@@ -702,36 +888,39 @@ begin
   if exists (select 1 from hh_room_players where room_id = r.id and player_id = me.id) then
     return jsonb_build_object('code', r.code);
   end if;
-  if r.status = 'live' and not coalesce((r.rules->>'late_join')::boolean, false) then
-    raise exception 'That game has already started. Wait for the next round.';
+  if r.status = 'live' and (not coalesce((r.rules->>'late_join')::boolean, false) or coalesce((r.rules->>'nicknames')::boolean, false)) then
+    raise exception 'That game has already started. Wait for the next one.';
   end if;
   select count(*) into n from hh_room_players where room_id = r.id;
   if n >= r.max_players then raise exception 'That room is full (% players).', r.max_players; end if;
   delete from hh_room_players rp using hh_rooms x where x.id = rp.room_id and rp.player_id = me.id and x.status = 'lobby';
-  insert into hh_room_players(room_id, player_id, lives, alive)
-  values (r.id, me.id, coalesce((r.rules->>'lives')::int, 3), true);
-  perform hh_room_event(r.id, 'join', me.name || ' joined.');
+  insert into hh_room_players(room_id, player_id, lives, alive, tokens)
+  values (r.id, me.id, coalesce((r.rules->>'lives')::int, 3), true, case when r.status = 'live' then r.start_tokens else 0 end);
+  -- With nicknames, the join is announced once the player has chosen one
+  if not coalesce((r.rules->>'nicknames')::boolean, false) then perform hh_room_event(r.id, 'join', me.name || ' joined.'); end if;
   return jsonb_build_object('code', r.code);
 end $$;
 
-create or replace function hh_room_finish(p_room int) returns void
-language plpgsql security definer set search_path = public as $$
-declare r hh_rooms; n int; w uuid; wname text; wteam int;
+-- Choose or change your nickname (lobby only)
+create or replace function hh_room_nick(p_token text, p_code text, p_nick text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; r hh_rooms; v text := regexp_replace(trim(coalesce(p_nick, '')), '\s+', ' ', 'g'); v_old text;
 begin
-  select * into r from hh_rooms where id = p_room;
-  if r.status <> 'live' then return; end if;
-  select count(*) into n from hh_room_players where room_id = p_room and role = 'player' and alive;
-  if n > 1 then return; end if;
-  select rp.player_id, p.name, p.team_id into w, wname, wteam
-    from hh_room_players rp join hh_players p on p.id = rp.player_id
-   where rp.room_id = p_room and rp.role = 'player' and rp.alive limit 1;
-  update hh_rooms set status = 'ended', ended_at = now(), winner_player_id = w where id = p_room;
-  if w is not null then
-    perform hh_room_event(p_room, 'win', wname || ' is the last one standing and wins!');
-    perform hh_add_points(wteam, w, coalesce((r.rules->>'win_points')::int, 0), 'Last Man Standing winner', 'Last Man Standing', 'lms');
-  else
-    perform hh_room_event(p_room, 'win', 'Nobody is left standing. No winner this round.');
+  me := hh_me(p_token);
+  select * into r from hh_rooms where code = upper(trim(p_code)) for update;
+  if not found then raise exception 'Room not found.'; end if;
+  if r.status <> 'lobby' then raise exception 'Nicknames can only be changed before the game starts.'; end if;
+  if not exists (select 1 from hh_room_players where room_id = r.id and player_id = me.id) then raise exception 'Join the room first.'; end if;
+  if length(v) < 2 or length(v) > 20 then raise exception 'Your nickname should be 2 to 20 characters.'; end if;
+  if exists (select 1 from hh_room_players rp join hh_players p on p.id = rp.player_id
+              where rp.room_id = r.id and rp.player_id <> me.id and (lower(rp.nickname) = lower(v) or p.name_key = lower(v))) then
+    raise exception 'Someone in this room already uses that name. Pick another.';
   end if;
+  select nickname into v_old from hh_room_players where room_id = r.id and player_id = me.id;
+  update hh_room_players set nickname = v where room_id = r.id and player_id = me.id;
+  if v_old = '' then perform hh_room_event(r.id, 'join', v || ' joined.');
+  elsif v_old <> v then perform hh_room_event(r.id, 'join', v_old || ' is now called ' || v || '.'); end if;
+  return jsonb_build_object('ok', true, 'nickname', v);
 end $$;
 
 create or replace function hh_room_leave(p_token text, p_code text) returns void
@@ -743,13 +932,13 @@ begin
   if not found then return; end if;
   select * into rp from hh_room_players where room_id = r.id and player_id = me.id;
   if not found then return; end if;
-  if r.status = 'live' and rp.role = 'player' and rp.alive then
+  if r.status = 'live' and rp.alive then
+    perform hh_room_event(r.id, 'out', hh_rp_name(r.id, me.id) || ' left the game.');
     update hh_room_players set alive = false, lives = 0, eliminated_at = now() where room_id = r.id and player_id = me.id;
-    perform hh_room_event(r.id, 'out', me.name || ' left the game.');
-    perform hh_room_finish(r.id);
+    perform hh_room_end_game(r.id);
   elsif r.status <> 'live' then
+    perform hh_room_event(r.id, 'leave', case when coalesce((r.rules->>'nicknames')::boolean, false) and rp.nickname = '' then 'A player left the room.' else hh_rp_name(r.id, me.id) || ' left the room.' end);
     delete from hh_room_players where room_id = r.id and player_id = me.id;
-    perform hh_room_event(r.id, 'leave', me.name || ' left the room.');
     if r.host_player_id = me.id then
       update hh_rooms set host_player_id = (select player_id from hh_room_players where room_id = r.id order by joined_at limit 1) where id = r.id;
     end if;
@@ -759,10 +948,10 @@ begin
   end if;
 end $$;
 
--- Deals roles and starts. Called by the host (token) or an admin (token null).
+-- Deals roles and tokens, then starts round 1. Called by the host (token) or an admin (token null).
 create or replace function hh_room_start(p_token text, p_code text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; r hh_rooms; n int; bad int; v_min int := hh_cfg_num(array['lms','minPlayers'], 3)::int;
+declare me hh_players; r hh_rooms; n int; bad int; v_min int := hh_cfg_num(array['lms','minPlayers'], 3)::int; v_tok int; v_missing int;
 begin
   select * into r from hh_rooms where code = upper(trim(p_code)) for update;
   if not found then raise exception 'Room not found.'; end if;
@@ -775,80 +964,172 @@ begin
   if r.status not in ('lobby', 'ended') then raise exception 'This game is already running.'; end if;
   select count(*) into n from hh_room_players where room_id = r.id;
   if n < v_min then raise exception 'You need at least % players to start.', v_min; end if;
+  if coalesce((r.rules->>'nicknames')::boolean, false) then
+    select count(*) into v_missing from hh_room_players where room_id = r.id and nickname = '';
+    if v_missing > 0 then raise exception 'Waiting for % player(s) to choose a nickname.', v_missing; end if;
+  end if;
   bad := coalesce((r.rules->>'bad_eggs')::int, 0);
   if bad <= 0 then bad := greatest(1, floor(n / greatest(coalesce((r.rules->>'bad_ratio')::numeric, 8), 1))::int); end if;
   if n - bad < 2 then bad := greatest(n - 2, 0); end if;
+  v_tok := hh_lms_start_tokens(r.rules, n);
   with ranked as (select player_id, row_number() over (order by random()) as rn from hh_room_players where room_id = r.id)
   update hh_room_players rp set role = case when ranked.rn <= bad then 'bad' else 'player' end,
          lives = case when ranked.rn <= bad then greatest(coalesce((r.rules->>'bad_lives')::int, 0), 0) else coalesce((r.rules->>'lives')::int, 3) end,
-         alive = true, kills = 0, last_attack_at = null, eliminated_at = null
+         alive = true, kills = 0, last_attack_at = null, eliminated_at = null, tokens = v_tok, offer = '{}', ability = null,
+         shield = false, redirect = false, attacked_turn = false, investigated = null, investigate_at = null,
+         attacks = 0, hits = 0, bounced = 0, trades = 0, abilities_used = 0, place = null
     from ranked where rp.room_id = r.id and rp.player_id = ranked.player_id;
-  update hh_rooms set status = 'live', started_at = now(), ended_at = null, winner_player_id = null, round = round + 1 where id = r.id;
-  perform hh_room_event(r.id, 'start', 'Round ' || (r.round + 1) || ' has started with ' || n || ' players' ||
-    case when coalesce((r.rules->>'show_bad_count')::boolean, true) then ' and ' || bad || ' bad egg' || case when bad = 1 then '' else 's' end else '' end || '. Good luck!');
+  update hh_rooms set status = 'live', started_at = now(), ended_at = null, winner_player_id = null, round = round + 1, start_tokens = v_tok
+   where id = r.id returning * into r;
+  perform hh_room_event(r.id, 'start', 'Game ' || r.round || ' has started with ' || n || ' players' ||
+    case when coalesce((r.rules->>'show_bad_count')::boolean, true) then ' and ' || bad || ' bad egg' || case when bad = 1 then '' else 's' end else '' end ||
+    '. Everyone has ' || v_tok || ' attack tokens. Good luck!');
+  perform hh_room_new_turn(r.id, null, true);
 end $$;
 
 create or replace function hh_room_attack(p_token text, p_code text, p_target uuid) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; r hh_rooms; a hh_room_players; t hh_room_players; tname text; tteam int;
-        v_cd numeric; v_msg text; v_res text;
+declare me hh_players; r hh_rooms; a hh_room_players; t hh_room_players; v_cd numeric; v_bounce boolean := false;
+        v_unlimited_bad boolean; v_tname text;
 begin
   me := hh_me(p_token);
-  select * into r from hh_rooms where code = upper(trim(p_code)) for update;
-  if not found or r.status <> 'live' then raise exception 'The game is not running.'; end if;
+  select * into r from hh_rooms where code = upper(trim(p_code));
+  if not found then raise exception 'Room not found.'; end if;
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id for update;
+  if r.status <> 'live' then raise exception 'The game is not running.'; end if;
   select * into a from hh_room_players where room_id = r.id and player_id = me.id;
   if not found then raise exception 'You are not in this room.'; end if;
-  if not a.alive then raise exception 'You are out of this round.'; end if;
+  if not a.alive then raise exception 'You are out of this game.'; end if;
   if p_target = me.id then raise exception 'You cannot attack yourself.'; end if;
   select * into t from hh_room_players where room_id = r.id and player_id = p_target;
   if not found then raise exception 'That player is not in this room.'; end if;
-  if not t.alive then raise exception 'That player is already out.'; end if;
-  select name, team_id into tname, tteam from hh_players where id = p_target;
+  if not t.alive then raise exception 'That player is already out. Your token was not used.'; end if;
+  if a.tokens <= 0 then raise exception 'You have no attack tokens left. You get more at the start of the next round.'; end if;
   v_cd := greatest(coalesce((r.rules->>'cooldown')::numeric, 0), 1);
   if a.last_attack_at is not null and a.last_attack_at > now() - make_interval(secs => v_cd) then
     raise exception 'Wait % more second(s) before attacking again.', ceil(extract(epoch from a.last_attack_at + make_interval(secs => v_cd) - now()));
   end if;
-  update hh_room_players set last_attack_at = now() where room_id = r.id and player_id = me.id;
+  v_unlimited_bad := coalesce((r.rules->>'bad_lives')::int, 0) <= 0;
+  v_tname := hh_rp_name(r.id, p_target);
+  update hh_room_players set tokens = tokens - 1, attacks = attacks + 1, attacked_turn = true, last_attack_at = now()
+   where room_id = r.id and player_id = me.id;
+  perform hh_room_event(r.id, 'attack', 'Someone attacked ' || v_tname || '.');
 
   if t.role = 'bad' then
-    if a.role = 'bad' then
-      return jsonb_build_object('result', 'nothing', 'message', 'Nothing happened.');
-    end if;
-    update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = me.id returning * into a;
-    perform hh_add_points(tteam, p_target, coalesce((r.rules->>'backfire_points')::int, 0), 'Backfire in Last Man Standing', 'Last Man Standing', 'lms');
-    if a.lives <= 0 then
-      update hh_room_players set alive = false, eliminated_at = now() where room_id = r.id and player_id = me.id;
-      perform hh_room_event(r.id, 'out', me.name || ' attacked a bad egg and is out!');
-      v_res := 'out'; v_msg := tname || ' is a bad egg! It backfired and you are out.';
-    else
-      v_res := 'backfire'; v_msg := tname || ' is a bad egg! It backfired: you lost a life (' || a.lives || ' left).';
-    end if;
-    -- Bad eggs with limited lives also lose one when attacked
-    if coalesce((r.rules->>'bad_lives')::int, 0) > 0 then
+    v_bounce := true;
+    perform hh_room_note(r.id, p_target, 'me', 'Someone attacked you. It bounced back to them.');
+    perform hh_add_points((select team_id from hh_players where id = p_target), p_target,
+      coalesce((r.rules->>'backfire_points')::int, 0), 'Backfire in Last Man Standing', 'Last Man Standing', 'lms');
+    if not v_unlimited_bad then
       update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = p_target returning * into t;
-      if t.lives <= 0 then
-        update hh_room_players set alive = false, eliminated_at = now() where room_id = r.id and player_id = p_target;
-        perform hh_room_event(r.id, 'out', tname || ' has been knocked out!');
-      end if;
+      perform hh_room_note(r.id, p_target, 'me-bad', 'You lost a life (' || greatest(t.lives, 0) || ' left).');
+      if t.lives <= 0 then perform hh_room_ko(r.id, p_target); end if;
     end if;
+  elsif t.redirect then
+    v_bounce := true;
+    update hh_room_players set redirect = false where room_id = r.id and player_id = p_target;
+    perform hh_room_note(r.id, p_target, 'me-good', 'Your Redirect sent an attack back to the attacker.');
+  elsif t.shield then
+    update hh_room_players set shield = false where room_id = r.id and player_id = p_target;
+    perform hh_room_note(r.id, p_target, 'me-good', 'Your Shield blocked an attack.');
   else
     update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = p_target returning * into t;
+    update hh_room_players set hits = hits + 1 where room_id = r.id and player_id = me.id;
     if t.lives <= 0 then
-      update hh_room_players set alive = false, eliminated_at = now() where room_id = r.id and player_id = p_target;
       update hh_room_players set kills = kills + 1 where room_id = r.id and player_id = me.id;
-      perform hh_add_points(me.team_id, me.id, coalesce((r.rules->>'kill_points')::int, 0), 'Elimination in Last Man Standing', 'Last Man Standing', 'lms');
-      perform hh_room_event(r.id, 'out',
-        case when coalesce((r.rules->>'show_attacker')::boolean, true) then me.name || ' eliminated ' || tname || '!' else tname || ' has been eliminated!' end);
-      v_res := 'eliminated'; v_msg := 'You eliminated ' || tname || '!';
+      perform hh_add_points(me.team_id, me.id, coalesce((r.rules->>'kill_points')::int, 0), 'Knock-out in Last Man Standing', 'Last Man Standing', 'lms');
+      perform hh_room_ko(r.id, p_target);
     else
-      v_res := 'hit'; v_msg := 'Hit! ' || tname || ' lost a life.';
+      perform hh_room_note(r.id, p_target, 'me-bad', 'Someone attacked you: −1 life (' || t.lives || ' left).');
     end if;
   end if;
-  perform hh_room_finish(r.id);
-  return jsonb_build_object('result', v_res, 'message', v_msg);
+
+  if v_bounce then
+    update hh_room_players set bounced = bounced + 1 where room_id = r.id and player_id = me.id;
+    if not (a.role = 'bad' and v_unlimited_bad) then
+      update hh_room_players set lives = lives - 1 where room_id = r.id and player_id = me.id returning * into a;
+      if a.lives <= 0 then perform hh_room_ko(r.id, me.id); end if;
+    end if;
+  end if;
+  perform hh_room_end_game(r.id);
+  select * into a from hh_room_players where room_id = r.id and player_id = me.id;
+  return jsonb_build_object('result', case when v_bounce then 'bounced' else 'sent' end,
+    'message', case when v_bounce then 'Your attack bounced back. −1 life.' else 'Attack sent.' end,
+    'tokens', a.tokens, 'lives', a.lives, 'alive', a.alive);
 end $$;
 
--- Moderator or admin: end without a winner, or reset to the lobby for another round
+-- Pick this round's ability: shield | redirect | supply
+create or replace function hh_room_ability(p_token text, p_code text, p_pick text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; r hh_rooms; a hh_room_players; v_n int; v_msg text;
+begin
+  me := hh_me(p_token);
+  select * into r from hh_rooms where code = upper(trim(p_code));
+  if not found then raise exception 'Room not found.'; end if;
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id for update;
+  if r.status <> 'live' then raise exception 'The game is not running.'; end if;
+  select * into a from hh_room_players where room_id = r.id and player_id = me.id;
+  if not found or not a.alive then raise exception 'You are not playing right now.'; end if;
+  if a.ability is not null then raise exception 'You already used your ability this round.'; end if;
+  if not (p_pick = any(a.offer)) then raise exception 'That ability is not one of your two this round.'; end if;
+  update hh_room_players set ability = p_pick, abilities_used = abilities_used + 1,
+         shield = shield or p_pick = 'shield', redirect = redirect or p_pick = 'redirect',
+         tokens = tokens + case when p_pick = 'supply' then greatest(coalesce((r.rules->>'supply_tokens')::int, 2), 0) else 0 end
+   where room_id = r.id and player_id = me.id;
+  v_n := greatest(coalesce((r.rules->>'supply_tokens')::int, 2), 0);
+  perform hh_room_event(r.id, 'ability', case p_pick when 'shield' then 'Someone used a Shield.' when 'redirect' then 'Someone used a Redirect.' else 'Someone called in a supply drop.' end);
+  v_msg := case p_pick when 'shield' then 'Shield is up. It blocks the first attack on you this round.'
+                       when 'redirect' then 'Redirect is ready. The first attack on you this round bounces back to the attacker.'
+                       else 'Supply drop! +' || v_n || ' tokens.' end;
+  return jsonb_build_object('ok', true, 'message', v_msg);
+end $$;
+
+-- Investigate: once per game, learn whether a player is a bad egg (result after a delay)
+create or replace function hh_room_investigate(p_token text, p_code text, p_target uuid) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; r hh_rooms; a hh_room_players; v_delay int;
+begin
+  me := hh_me(p_token);
+  select * into r from hh_rooms where code = upper(trim(p_code));
+  if not found then raise exception 'Room not found.'; end if;
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id for update;
+  if r.status <> 'live' then raise exception 'The game is not running.'; end if;
+  select * into a from hh_room_players where room_id = r.id and player_id = me.id;
+  if not found or not a.alive then raise exception 'You are not playing right now.'; end if;
+  if a.role = 'bad' then raise exception 'Bad eggs cannot investigate.'; end if;
+  if a.investigate_at is not null then raise exception 'You have already used your investigation this game.'; end if;
+  if p_target = me.id then raise exception 'Pick someone else.'; end if;
+  if not exists (select 1 from hh_room_players where room_id = r.id and player_id = p_target and alive) then raise exception 'Pick a player who is still in.'; end if;
+  v_delay := greatest(coalesce((r.rules->>'investigate_delay')::int, 60), 0);
+  update hh_room_players set investigated = p_target, investigate_at = now() where room_id = r.id and player_id = me.id;
+  perform hh_room_event(r.id, 'ability', 'Someone used Investigate.');
+  return jsonb_build_object('ok', true, 'message', 'Investigating ' || hh_rp_name(r.id, p_target) || '. Your result arrives in ' || v_delay || ' seconds.');
+end $$;
+
+-- Trade tokens for a life, as often as you can afford it
+create or replace function hh_room_trade(p_token text, p_code text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; r hh_rooms; a hh_room_players; v_cost int;
+begin
+  me := hh_me(p_token);
+  select * into r from hh_rooms where code = upper(trim(p_code));
+  if not found then raise exception 'Room not found.'; end if;
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id for update;
+  if r.status <> 'live' then raise exception 'The game is not running.'; end if;
+  select * into a from hh_room_players where room_id = r.id and player_id = me.id;
+  if not found or not a.alive then raise exception 'You are not playing right now.'; end if;
+  v_cost := greatest(coalesce((r.rules->>'trade_cost')::int, 3), 1);
+  if a.tokens < v_cost then raise exception 'You need % tokens to trade for a life.', v_cost; end if;
+  update hh_room_players set tokens = tokens - v_cost, lives = lives + 1, trades = trades + 1 where room_id = r.id and player_id = me.id returning * into a;
+  perform hh_room_event(r.id, 'ability', 'Someone traded tokens for a life.');
+  return jsonb_build_object('ok', true, 'message', 'Traded ' || v_cost || ' tokens for 1 life.', 'tokens', a.tokens, 'lives', a.lives);
+end $$;
+
+-- Moderator or admin: end without a winner, back to the lobby, close, or switch nicknames (lobby)
 create or replace function hh_room_control(p_token text, p_code text, p_action text) returns void
 language plpgsql security definer set search_path = public, extensions as $$
 declare me hh_players; r hh_rooms;
@@ -862,15 +1143,23 @@ begin
     if r.host_player_id is distinct from me.id and not hh_is_admin() then raise exception 'Only the moderator can do that.'; end if;
   end if;
   if p_action = 'end' then
-    update hh_rooms set status = 'ended', ended_at = now() where id = r.id and status = 'live';
-    perform hh_room_event(r.id, 'win', 'The moderator ended this round.');
+    if r.status = 'live' then
+      perform hh_room_end_game(r.id, true);
+      update hh_rooms set winner_player_id = null where id = r.id;
+      perform hh_room_event(r.id, 'win', 'The moderator ended this game. No winner.');
+    end if;
   elsif p_action = 'again' then
-    update hh_rooms set status = 'lobby', winner_player_id = null, started_at = null, ended_at = null where id = r.id;
-    update hh_room_players set role = 'player', lives = coalesce((r.rules->>'lives')::int, 3), alive = true, kills = 0,
-           last_attack_at = null, eliminated_at = null where room_id = r.id;
-    perform hh_room_event(r.id, 'info', 'Back in the lobby. Waiting for the moderator to start the next round.');
+    update hh_rooms set status = 'lobby', winner_player_id = null, started_at = null, ended_at = null, turn = 0, turn_ends_at = null where id = r.id;
+    update hh_room_players set role = 'player', lives = coalesce((r.rules->>'lives')::int, 3), alive = true, kills = 0, tokens = 0,
+           last_attack_at = null, eliminated_at = null, offer = '{}', ability = null, shield = false, redirect = false,
+           attacked_turn = false, investigated = null, investigate_at = null, place = null where room_id = r.id;
+    perform hh_room_event(r.id, 'info', 'Back in the lobby. Waiting for the moderator to start the next game.');
+  elsif p_action in ('nicknames_on', 'nicknames_off') then
+    if r.status <> 'lobby' then raise exception 'Change this before the game starts.'; end if;
+    update hh_rooms set rules = rules || jsonb_build_object('nicknames', p_action = 'nicknames_on') where id = r.id;
+    perform hh_room_event(r.id, 'info', case when p_action = 'nicknames_on' then 'Nicknames are on. Choose yours before the game starts.' else 'Nicknames are off. Real names will be used.' end);
   elsif p_action = 'close' then
-    update hh_rooms set status = 'closed', ended_at = now() where id = r.id;
+    update hh_rooms set status = 'closed', ended_at = now(), turn_ends_at = null where id = r.id;
     perform hh_room_event(r.id, 'info', 'This room has been closed.');
   else raise exception 'Unknown action.';
   end if;
@@ -878,32 +1167,61 @@ end $$;
 
 create or replace function hh_room_poll(p_token text, p_code text, p_since_event bigint, p_since_chat bigint)
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; r hh_rooms; mine hh_room_players; v_in boolean; v_cd numeric;
+declare me hh_players; r hh_rooms; mine hh_room_players; v_in boolean; v_cd numeric; v_nick boolean; v_hide_names boolean;
+        v_delay int; v_inv jsonb := null;
 begin
   me := hh_me(p_token);
   select * into r from hh_rooms where code = upper(trim(p_code));
   if not found then raise exception 'Room not found.'; end if;
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id;
   select * into mine from hh_room_players where room_id = r.id and player_id = me.id;
   v_in := found;
   v_cd := coalesce((r.rules->>'cooldown')::numeric, 0);
+  v_nick := coalesce((r.rules->>'nicknames')::boolean, false);
+  v_hide_names := v_nick and r.status <> 'ended';
+  v_delay := greatest(coalesce((r.rules->>'investigate_delay')::int, 60), 0);
+  if v_in and mine.investigate_at is not null then
+    v_inv := jsonb_build_object('target', hh_rp_name(r.id, mine.investigated),
+      'ready_at', mine.investigate_at + make_interval(secs => v_delay),
+      'bad', case when now() >= mine.investigate_at + make_interval(secs => v_delay) or r.status = 'ended'
+                  then (select role = 'bad' from hh_room_players where room_id = r.id and player_id = mine.investigated) else null end);
+  end if;
   return jsonb_build_object(
     'now', now(),
     'room', jsonb_build_object('code', r.code, 'name', r.name, 'status', r.status, 'is_public', r.is_public, 'max', r.max_players,
-              'round', r.round, 'rules', r.rules, 'host_id', r.host_player_id,
+              'game', r.round, 'turn', r.turn, 'turn_ends_at', r.turn_ends_at, 'start_tokens', r.start_tokens,
+              'no_hiding', r.status = 'live' and coalesce((r.rules->>'no_hiding')::boolean, true)
+                           and r.turn_regulars between 2 and coalesce((r.rules->>'no_hiding_at')::int, 3),
+              'rules', r.rules, 'host_id', r.host_player_id,
               'host', (select name from hh_players where id = r.host_player_id),
-              'winner', (select name from hh_players where id = r.winner_player_id)),
+              'winner', case when r.winner_player_id is null then null else hh_rp_name(r.id, r.winner_player_id) end,
+              'winner_real', (select name from hh_players where id = r.winner_player_id)),
     'me', case when v_in then jsonb_build_object('in', true, 'role', mine.role, 'lives', mine.lives, 'alive', mine.alive,
-              'kills', mine.kills, 'is_host', r.host_player_id = me.id,
+              'tokens', mine.tokens, 'nickname', mine.nickname, 'offer', to_jsonb(mine.offer), 'ability', mine.ability,
+              'shield', mine.shield, 'redirect', mine.redirect, 'attacked_turn', mine.attacked_turn,
+              'investigate', v_inv, 'kills', mine.kills, 'is_host', r.host_player_id = me.id,
               'next_attack_at', case when mine.last_attack_at is null then null else mine.last_attack_at + make_interval(secs => greatest(v_cd, 1)) end)
               else jsonb_build_object('in', false, 'is_host', false) end,
-    'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'team_id', p.team_id,
+    'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id,
+                  'name', case when v_nick and rp.nickname <> '' then rp.nickname when v_hide_names then '(choosing a nickname)' else p.name end,
+                  'has_nick', rp.nickname <> '',
+                  'team_id', case when v_hide_names then null else p.team_id end,
                   'alive', rp.alive,
                   'role', case when r.status = 'ended' and coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end)
-                  order by rp.alive desc, p.name), '[]'::jsonb)
+                  order by rp.alive desc, lower(case when v_nick and rp.nickname <> '' then rp.nickname else p.name end)), '[]'::jsonb)
                   from hh_room_players rp join hh_players p on p.id = rp.player_id where rp.room_id = r.id),
-    'events', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'body', body, 'at', created_at) order by id), '[]'::jsonb)
-                 from (select * from hh_room_events where room_id = r.id and id > coalesce(p_since_event, 0) order by id desc limit 60) e),
-    'chat', case when v_in then (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'team_id', team_id, 'body', body, 'at', created_at, 'mine', player_id = me.id) order by id), '[]'::jsonb)
+    'results', case when r.status = 'ended' then (select coalesce(jsonb_agg(jsonb_build_object('name', p.name, 'nickname', rp.nickname,
+                  'team_id', p.team_id, 'role', case when coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end,
+                  'place', rp.place, 'attacks', rp.attacks, 'hits', rp.hits, 'kills', rp.kills, 'bounced', rp.bounced,
+                  'trades', rp.trades, 'abilities', rp.abilities_used, 'alive', rp.alive)
+                  order by rp.place nulls last, rp.role, p.name), '[]'::jsonb)
+                  from hh_room_players rp join hh_players p on p.id = rp.player_id where rp.room_id = r.id) else null end,
+    'events', (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'body', body, 'at', created_at, 'private', player_id is not null) order by id), '[]'::jsonb)
+                 from (select * from hh_room_events where room_id = r.id and id > coalesce(p_since_event, 0)
+                         and (player_id is null or player_id = me.id) order by id desc limit 60) e),
+    'chat', case when v_in then (select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'team_id', case when v_hide_names then null else team_id end,
+                 'body', body, 'at', created_at, 'mine', player_id = me.id) order by id), '[]'::jsonb)
                  from (select * from hh_chat where room_id = r.id and id > coalesce(p_since_chat, 0) order by id desc limit 60) c) else '[]'::jsonb end
   );
 end $$;
@@ -920,16 +1238,17 @@ begin
   if not coalesce((r.rules->>'chat')::boolean, true) then raise exception 'Chat is off in this room.'; end if;
   select * into mine from hh_room_players where room_id = r.id and player_id = me.id;
   if not found then raise exception 'Join the room to chat.'; end if;
+  if coalesce((r.rules->>'nicknames')::boolean, false) and mine.nickname = '' then raise exception 'Choose your nickname first.'; end if;
   if r.status = 'live' and not mine.alive and not coalesce((r.rules->>'ghost_chat')::boolean, false) then
     raise exception 'You are out, so you can read the chat but not send.';
   end if;
   if exists (select 1 from hh_chat where room_id = r.id and player_id = me.id and created_at > now() - make_interval(secs => v_gap)) then
     raise exception 'Slow down a little.';
   end if;
-  insert into hh_chat(room_id, player_id, name, team_id, body) values (r.id, me.id, me.name, me.team_id, v_body);
+  insert into hh_chat(room_id, player_id, name, team_id, body) values (r.id, me.id, hh_rp_name(r.id, me.id), me.team_id, v_body);
 end $$;
 
--- Admin view of a room: every role and life
+-- Admin view of a room: every role, life, token and nickname
 create or replace function hh_admin_room_view(p_code text) returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare r hh_rooms;
@@ -937,12 +1256,73 @@ begin
   if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
   select * into r from hh_rooms where code = upper(trim(p_code));
   if not found then raise exception 'Room not found.'; end if;
-  return jsonb_build_object('room', to_jsonb(r),
-    'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'team_id', p.team_id, 'role', rp.role,
-                 'lives', rp.lives, 'alive', rp.alive, 'kills', rp.kills) order by rp.role, rp.alive desc, p.name), '[]'::jsonb)
+  perform hh_room_tick(r.id);
+  select * into r from hh_rooms where id = r.id;
+  return jsonb_build_object('room', to_jsonb(r), 'now', now(),
+    'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'name', p.name, 'nickname', rp.nickname, 'team_id', p.team_id, 'role', rp.role,
+                 'lives', rp.lives, 'tokens', rp.tokens, 'alive', rp.alive, 'kills', rp.kills, 'ability', rp.ability,
+                 'shield', rp.shield, 'redirect', rp.redirect, 'attacked', rp.attacked_turn) order by rp.role, rp.alive desc, p.name), '[]'::jsonb)
                  from hh_room_players rp join hh_players p on p.id = rp.player_id where rp.room_id = r.id),
-    'events', (select coalesce(jsonb_agg(jsonb_build_object('body', body, 'at', created_at) order by id desc), '[]'::jsonb)
-                 from (select * from hh_room_events where room_id = r.id order by id desc limit 30) e));
+    'events', (select coalesce(jsonb_agg(jsonb_build_object('body', case when e.player_id is null then e.body
+                 else '(to ' || coalesce((select name from hh_players where id = e.player_id), '?') || ') ' || e.body end, 'at', e.created_at) order by e.id desc), '[]'::jsonb)
+                 from (select * from hh_room_events where room_id = r.id order by id desc limit 40) e));
+end $$;
+
+-- ─── PROFILE ────────────────────────────────────────────────────────────────
+create or replace function hh_profile(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; v_pts int; v_rank int; v_order int[] := hh_hunt_order(); ch jsonb := hh_state_get('charades'); k jsonb := hh_state_get('karaoke');
+begin
+  me := hh_me(p_token);
+  select coalesce(sum(amount), 0) into v_pts from hh_points where player_id = me.id;
+  select 1 + count(*) into v_rank from (select player_id, sum(amount) s from hh_points where player_id is not null group by player_id) x where x.s > v_pts;
+  return jsonb_build_object('now', now(), 'name', me.name, 'team_id', me.team_id, 'joined', me.created_at,
+    'points', v_pts, 'rank', case when v_pts > 0 then v_rank else null end,
+    'by_game', (select coalesce(jsonb_agg(jsonb_build_object('game', g, 'points', s) order by s desc), '[]'::jsonb)
+                  from (select coalesce(nullif(game, ''), 'Other') g, sum(amount)::int s from hh_points where player_id = me.id group by 1) x),
+    'lms', jsonb_build_object('played', (select count(*) from hh_lms_results where player_id = me.id),
+                              'won', (select count(*) from hh_lms_results where player_id = me.id and won),
+                              'knockouts', (select coalesce(sum(kills), 0) from hh_lms_results where player_id = me.id),
+                              'recent', (select coalesce(jsonb_agg(jsonb_build_object('room', room_name, 'place', place, 'won', won, 'role', role, 'at', created_at) order by id desc), '[]'::jsonb)
+                                           from (select * from hh_lms_results where player_id = me.id order by id desc limit 5) x)),
+    'hunt', (select jsonb_build_object('step', least(h.step, coalesce(array_length(v_order, 1), 0)), 'total', coalesce(array_length(v_order, 1), 0),
+                    'done', h.stage = 'done', 'status', coalesce(hh_state_get('hunt')->>'status', 'off'))
+               from hh_hunt_teams h where h.team_id = me.team_id),
+    'karaoke', (select jsonb_build_object('songs', count(*), 'titles', coalesce(jsonb_agg(s.title) filter (where s.done), '[]'::jsonb),
+                       'avg', (select round(avg(r.score)::numeric, 1) from hh_karaoke_ratings r join hh_karaoke_songs s2 on s2.id = r.song_id where s2.singer_player = me.id))
+                  from hh_karaoke_songs s where s.singer_player = me.id),
+    'now_on', jsonb_build_object(
+        'activities', (select coalesce(jsonb_agg(title order by sort, id), '[]'::jsonb) from hh_activities where visible and status = 'live'),
+        'hunt', coalesce(hh_state_get('hunt')->>'status', 'off') = 'live',
+        'charades', coalesce((ch->>'shown')::boolean, false),
+        'karaoke', (select jsonb_build_object('singer', singer, 'title', title) from hh_karaoke_songs where id = (k->>'song_id')::int),
+        'rooms', (select coalesce(jsonb_agg(jsonb_build_object('code', r.code, 'name', r.name, 'status', r.status)), '[]'::jsonb)
+                    from hh_rooms r join hh_room_players rp on rp.room_id = r.id where rp.player_id = me.id and r.status in ('lobby', 'live'))));
+end $$;
+
+-- Change your name (and optionally your PIN) without signing out
+create or replace function hh_profile_update(p_token text, p_name text, p_pin_old text, p_pin_new text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; v_name text := regexp_replace(trim(coalesce(p_name, '')), '\s+', ' ', 'g'); v_old text;
+begin
+  me := hh_me(p_token);
+  v_old := me.name;
+  if v_name <> '' and v_name <> me.name then
+    if length(v_name) < 2 or length(v_name) > 30 then raise exception 'Your name should be 2 to 30 characters.'; end if;
+    if exists (select 1 from hh_players where name_key = lower(v_name) and id <> me.id) then
+      raise exception 'Someone already uses that name. Add your surname or an initial.';
+    end if;
+    update hh_players set name = v_name, name_key = lower(v_name) where id = me.id;
+    insert into hh_audit(actor, action, target) values ('player: ' || v_old, 'changed name to', v_name);
+  end if;
+  if coalesce(p_pin_new, '') <> '' then
+    if coalesce(p_pin_new, '') !~ '^[0-9]{4,8}$' then raise exception 'Your new PIN should be 4 to 8 digits.'; end if;
+    if extensions.crypt(coalesce(p_pin_old, ''), me.pin_hash) <> me.pin_hash then raise exception 'Your current PIN is not right.'; end if;
+    update hh_players set pin_hash = extensions.crypt(p_pin_new, extensions.gen_salt('bf', 8)) where id = me.id;
+    insert into hh_audit(actor, action, target) values ('player: ' || coalesce(nullif(v_name, ''), v_old), 'changed PIN', '');
+  end if;
+  select * into me from hh_players where id = me.id;
+  return jsonb_build_object('ok', true, 'player', jsonb_build_object('id', me.id, 'name', me.name, 'team_id', me.team_id));
 end $$;
 
 -- ─── TREASURE HUNT (v3: shared code pools, Navigator phone, complaints) ─────
@@ -1569,7 +1949,7 @@ declare t text;
 begin
   foreach t in array array['hh_settings','hh_state','hh_teams','hh_players','hh_sessions','hh_admins','hh_points','hh_games','hh_activities',
                            'hh_announcements','hh_rooms','hh_room_players','hh_room_events','hh_chat','hh_hunt_steps','hh_hunt_codes','hh_hunt_finals','hh_hunt_decoys','hh_hunt_teams','hh_audit',
-                           'hh_hunt_appeals','hh_charades_words','hh_karaoke_songs','hh_karaoke_ratings']
+                           'hh_hunt_appeals','hh_charades_words','hh_karaoke_songs','hh_karaoke_ratings','hh_lms_results']
   loop
     execute format('alter table %I enable row level security', t);
     execute format('grant select, insert, update, delete on %I to anon, authenticated', t);
@@ -1593,8 +1973,10 @@ grant execute on all functions in schema public to anon, authenticated;
 do $$
 declare f text;
 begin
-  foreach f in array array['hh_me(text)','hh_add_points(integer,uuid,integer,text,text,text)','hh_room_finish(integer)',
+  foreach f in array array['hh_me(text)','hh_add_points(integer,uuid,integer,text,text,text)',
     'hh_room_event(integer,text,text)','hh_audit_trg()','hh_points_bi()',
+    'hh_room_note(integer,uuid,text,text)','hh_rp_name(integer,uuid)','hh_lms_start_tokens(jsonb,integer)','hh_room_ko(integer,uuid)',
+    'hh_room_end_game(integer,boolean)','hh_room_new_turn(integer,timestamp with time zone,boolean)','hh_room_end_turn(integer)','hh_room_tick(integer)',
     'hh_hunt_order()','hh_hunt_fill()','hh_hunt_fill_trg()','hh_players_team_trg()','hh_hunt_team(integer)','hh_hunt_nav_name()',
     'hh_hunt_require_nav(text,hh_players,hh_hunt_teams)','hh_hunt_started(jsonb)','hh_hunt_next(integer,text)','hh_answer_ok(text,text,integer)',
     'hh_team_totals()','hh_cfg()','hh_cfg_num(text[],numeric)','hh_cfg_bool(text[],boolean)','hh_state_get(text)','hh_lms_rules(jsonb)']
@@ -1634,7 +2016,7 @@ do $$
 begin
   if not exists (select 1 from hh_hunt_steps) then
     insert into hh_hunt_steps(label, sort) select 'Step ' || g, g from generate_series(1, 8) g;
-    update hh_hunt_steps set clue = 'Sample clue ' || sort || '. Replace it in Admin → Treasure hunt.', hint = 'Sample hint ' || sort || '.', hint_on = true;
+    update hh_hunt_steps set clue = 'Sample clue ' || sort || '. Replace it in Admin → Treasure hunt.', hint = 'Sample hint ' || sort || '.', hint_on = true where true;
     update hh_hunt_codes c set question = 'Sample question (step ' || s.sort || ', code ' || c.slot || '): type the password "test".', answer = 'test'
       from hh_hunt_steps s where s.id = c.step_id;
     update hh_hunt_finals f set riddle = 'Sample final riddle for Team ' || t.name || ': describe your committee member here.',

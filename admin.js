@@ -289,11 +289,16 @@ const ADMIN = {
           ${F('Game is open', 'lms.enabled', 'bool')}${F('Players can create rooms', 'lms.playersCanCreate', 'bool')}${F('Players can choose the rules', 'lms.playersCanSetRules', 'bool')}
           ${F('Most players in a room', 'lms.maxPlayers', 'number')}${F('Fewest players to start', 'lms.minPlayers', 'number')}${F('Seconds between chat messages', 'lms.chatGapSeconds', 'number')}</div>
           <h3 class="h4">Default rules for new rooms</h3><div class="set-grid">
-          ${F('Lives each', 'lms.defaults.lives', 'number')}${F('Bad eggs (0 = automatic)', 'lms.defaults.bad_eggs', 'number')}${F('Automatic: 1 bad egg per … players', 'lms.defaults.bad_ratio', 'number')}
-          ${F('Bad eggs\' lives (0 = they can never be knocked out)', 'lms.defaults.bad_lives', 'number')}${F('Seconds between attacks', 'lms.defaults.cooldown', 'number')}${F('Winner points', 'lms.defaults.win_points', 'number')}${F('Points per elimination', 'lms.defaults.kill_points', 'number')}
-          ${F('Points to a bad egg\'s team when someone backfires on them', 'lms.defaults.backfire_points', 'number')}
-          ${F('Show who eliminated whom', 'lms.defaults.show_attacker', 'bool')}${F('Announce how many bad eggs', 'lms.defaults.show_bad_count', 'bool')}${F('Chat on', 'lms.defaults.chat', 'bool')}
-          ${F('Eliminated players can still chat', 'lms.defaults.ghost_chat', 'bool')}${F('Players can join after the start', 'lms.defaults.late_join', 'bool')}${F('Show the bad eggs at the end', 'lms.defaults.reveal_roles_at_end', 'bool')}</div>
+          ${F('Lives each', 'lms.defaults.lives', 'number')}${F('Round length (seconds: 45, 60, 90 or 120)', 'lms.defaults.round_seconds', 'number')}
+          ${F('Starting tokens (0 = automatic: half the players)', 'lms.defaults.tokens_start', 'number')}${F('Automatic tokens: at least', 'lms.defaults.tokens_min', 'number')}${F('Automatic tokens: at most', 'lms.defaults.tokens_max', 'number')}
+          ${F('Tokens added every round', 'lms.defaults.tokens_per_round', 'number')}${F('Tokens to trade for 1 life', 'lms.defaults.trade_cost', 'number')}${F('Supply drop gives (tokens)', 'lms.defaults.supply_tokens', 'number')}
+          ${F('Investigate result after (seconds)', 'lms.defaults.investigate_delay', 'number')}${F('Abilities each round (Shield, Redirect, Supply drop)', 'lms.defaults.abilities', 'bool')}
+          ${F('No-hiding rule', 'lms.defaults.no_hiding', 'bool')}${F('No-hiding starts when this many regular players are left', 'lms.defaults.no_hiding_at', 'number')}${F('Nicknames on by default', 'lms.defaults.nicknames', 'bool')}
+          ${F('Bad eggs (0 = automatic)', 'lms.defaults.bad_eggs', 'number')}${F('Automatic: 1 bad egg per … players', 'lms.defaults.bad_ratio', 'number')}
+          ${F('Bad eggs\' lives (0 = they can never be knocked out)', 'lms.defaults.bad_lives', 'number')}${F('Seconds between attacks', 'lms.defaults.cooldown', 'number')}${F('Winner points', 'lms.defaults.win_points', 'number')}${F('Points per knock-out', 'lms.defaults.kill_points', 'number')}
+          ${F('Points to a bad egg\'s team when an attack bounces off them', 'lms.defaults.backfire_points', 'number')}
+          ${F('Announce how many bad eggs', 'lms.defaults.show_bad_count', 'bool')}${F('Chat on', 'lms.defaults.chat', 'bool')}
+          ${F('Knocked-out players can still chat', 'lms.defaults.ghost_chat', 'bool')}${F('Players can join after the start (not with nicknames)', 'lms.defaults.late_join', 'bool')}${F('Show the bad eggs at the end', 'lms.defaults.reveal_roles_at_end', 'bool')}</div>
           <p class="muted small">Current defaults: ${esc(LMS.rulesLine(d))}</p>${saveBtn()}`)}</div>`;
     },
     mounted(params) {
@@ -302,13 +307,18 @@ const ADMIN = {
       Poll.every('adminRoom', () => 3, async () => {
         const v = await DB.admin.roomView(code); const el = $('#room-mon'); if (!el) return Poll.stop('adminRoom');
         const r = v.room;
-        el.innerHTML = `${box(`${r.code} · ${r.name}`, `<p>Status <span class="tag ${r.status === 'live' ? 'tag-live' : ''}">${esc(r.status)}</span> · Round ${r.round} · ${v.players.length}/${r.max_players} players · ${esc(LMS.rulesLine(r.rules))}</p>
-            <div class="btn-row">${r.status === 'lobby' || r.status === 'ended' ? `<button class="btn btn-gold" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="start">Start ${r.status === 'ended' ? 'a new round' : 'the game'}</button>` : ''}
-            ${r.status === 'live' ? `<button class="btn" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="end">End round</button>` : ''}
+        const left = r.turn_ends_at ? Math.max(0, Math.ceil((Date.parse(r.turn_ends_at) - Date.parse(v.now)) / 1000)) : null;
+        el.innerHTML = `${box(`${r.code} · ${r.name}`, `<p>Status <span class="tag ${r.status === 'live' ? 'tag-live' : ''}">${esc(r.status)}</span> · Game ${r.round}${r.status === 'live' ? ` · Round ${r.turn} (${left}s left)` : ''} · ${v.players.length}/${r.max_players} players</p>
+            <p class="muted small">${esc(LMS.rulesLine(r.rules))}</p>
+            <div class="btn-row">${r.status === 'lobby' || r.status === 'ended' ? `<button class="btn btn-gold" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="start">Start ${r.status === 'ended' ? 'a new game' : 'the game'}</button>` : ''}
+            ${r.status === 'live' ? `<button class="btn" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="end">End game</button>` : ''}
             ${r.status === 'ended' ? `<button class="btn" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="again">Back to lobby</button>` : ''}
             ${r.status !== 'closed' ? `<button class="btn btn-ghost" data-act="adm.roomDo" data-code="${esc(r.code)}" data-do="close">Close room</button>` : ''}</div>`)}
-          ${box('Players (secret roles visible to admins only)', `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Team</th><th>Role</th><th>Lives</th><th>Status</th><th>Kills</th><th></th></tr></thead><tbody>
-            ${v.players.map((p) => { const t = App.team(p.team_id); return `<tr><td>${esc(p.name)}</td><td>${esc(t ? t.name : '')}</td><td>${p.role === 'bad' ? '<span class="tag tag-bad">bad egg</span>' : 'player'}</td><td>${p.role === 'bad' ? '∞' : p.lives}</td><td>${p.alive ? 'in' : 'out'}</td><td>${p.kills}</td>
+          ${box('Players (secret: admins only)', `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Nickname</th><th>Team</th><th>Role</th><th>Lives</th><th>Tokens</th><th>This round</th><th>Status</th><th>KOs</th><th></th></tr></thead><tbody>
+            ${v.players.map((p) => { const t = App.team(p.team_id); return `<tr><td>${esc(p.name)}</td><td>${esc(p.nickname)}</td><td>${esc(t ? t.name : '')}</td><td>${p.role === 'bad' ? '<span class="tag tag-bad">bad egg</span>' : 'player'}</td>
+              <td>${p.role === 'bad' && !Number(r.rules.bad_lives || 0) ? '∞' : p.lives}</td><td>${p.tokens}</td>
+              <td><small>${[p.ability, p.shield ? 'shield up' : '', p.redirect ? 'redirect ready' : '', p.attacked ? 'attacked' : ''].filter(Boolean).map(esc).join(' · ')}</small></td>
+              <td>${p.alive ? 'in' : 'out'}</td><td>${p.kills}</td>
               <td><button class="btn small btn-ghost" data-act="adm.roomKick" data-room="${r.id}" data-id="${p.id}">Remove</button></td></tr>`; }).join('')}</tbody></table></div>`)}
           ${box('Room feed', `<ul class="log">${v.events.map((e) => `<li><small class="muted">${esc(fmtTime(e.at))}</small> ${esc(e.body)}</li>`).join('')}</ul>`)}`;
       });

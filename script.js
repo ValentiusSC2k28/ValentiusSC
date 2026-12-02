@@ -79,16 +79,17 @@ const DEFAULT_SETTINGS = {
     adminLink: 'Admin',
     offline: 'Connection lost. Retrying…',
     lmsTitle: 'Last Man Standing',
-    lmsIntro: 'Everyone has hidden lives. Attack to knock players out, but attacking a bad egg backfires. The last regular player standing wins.',
+    lmsIntro: '**How it works**\n- Each attack token takes 1 life from the player you pick. Everyone gets +1 token every round.\n- Each round, pick 1 of your 2 abilities: Shield, Redirect or Supply drop. You can Investigate once per game.\n- Attacking a bad egg, or someone using Redirect, bounces back and costs YOU a life.\n- Trade tokens for lives any time. Other players\' lives are hidden.\n- When only a few are left: attack every round or lose a life. The last regular player standing wins.',
+    lmsNoHiding: 'No hiding: attack someone before this round ends or you lose a life!',
     lmsCreate: 'Create a room',
     lmsJoinCode: 'Join with a code',
     lmsNoRooms: 'No open rooms yet. Create one!',
     lmsRolePlayer: 'You are a PLAYER',
-    lmsRolePlayerNote: 'Survive to the end. Avoid attacking bad eggs: it costs you a life.',
+    lmsRolePlayerNote: 'Survive to the end. Attacking a bad egg bounces back and costs you a life.',
     lmsRoleBad: 'You are a BAD EGG',
-    lmsRoleBadNote: 'You cannot win. Blend in and get others to attack you: it backfires on them.',
+    lmsRoleBadNote: 'You cannot win. Blend in and get others to attack you: it bounces back on them.',
     lmsLives: 'Your lives',
-    lmsOut: 'You are out of this round.',
+    lmsOut: 'You are out of this game.',
     lmsWaiting: 'Waiting for the moderator to start…',
     lmsAttack: 'Attack',
     lmsChatPlaceholder: 'Message the room',
@@ -128,6 +129,9 @@ const DEFAULT_SETTINGS = {
     huntComplainPending: 'An admin is checking your answer…',
     huntComplainRejected: 'An admin checked it: that answer was not accepted.',
     menuOtherGames: 'Other online games',
+    menuProfile: 'My profile',
+    profileTitle: 'My profile',
+    profileNameNote: 'This is also the name you sign in with. After changing it, sign in with the new name and the same PIN.',
     charadesTitle: 'Charades',
     charadesTagline: 'Act it out. No words, no sounds!',
     charadesWaiting: 'Waiting for the next word…',
@@ -171,8 +175,10 @@ const DEFAULT_SETTINGS = {
   reveal: { defaultSeconds: 10, stepSeconds: 2.5, showMvp: true },
   lms: {
     enabled: true, playersCanCreate: true, playersCanSetRules: true, maxPlayers: 50, minPlayers: 3, chatGapSeconds: 2,
-    defaults: { lives: 3, bad_eggs: 0, bad_ratio: 8, cooldown: 0, show_attacker: true, show_bad_count: true, chat: true,
-                ghost_chat: false, late_join: false, win_points: 50, kill_points: 0, backfire_points: 0, reveal_roles_at_end: true, bad_lives: 0 },
+    defaults: { lives: 3, bad_eggs: 0, bad_ratio: 8, cooldown: 0, show_bad_count: true, chat: true,
+                ghost_chat: false, late_join: false, win_points: 50, kill_points: 0, backfire_points: 0, reveal_roles_at_end: true, bad_lives: 0,
+                round_seconds: 60, tokens_start: 0, tokens_min: 4, tokens_max: 10, tokens_per_round: 1, trade_cost: 3, supply_tokens: 2,
+                investigate_delay: 60, abilities: true, no_hiding: true, no_hiding_at: 3, nicknames: false },
   },
   hunt: { enabled: true, navigatorName: 'Navigator', hintCost: 10, wrongScanPenalty: 10, decoyPenalty: 10, wrongAnswerLockSeconds: 30, showRace: true, cameraScan: true,
           typoTolerance: 1, complaints: true },
@@ -521,6 +527,7 @@ const App = {
     $('#tabs').innerHTML = tabs.map(([id, label, icon]) => `<a href="#/${id}" class="tab ${this.view === id ? 'on' : ''}">${ICON(icon)}<span>${esc(label)}</span></a>`).join('');
     $('#team-chip').innerHTML = team ? `<a href="#/team/${team.id}" aria-label="See Team ${esc(team.name)}"><span class="dot" style="background:${esc(team.color)}"></span>${esc(team.name)}</a>` : '';
     $('#drawer-list').innerHTML = [
+      `<a href="#/profile" data-act="nav.close" class="drawer-profile">${ICON('user')} ${esc(T('menuProfile'))}${this.me ? ` <small>${esc(this.me.name)}</small>` : ''}</a>`,
       ...tabs.map(([id, label]) => `<a href="#/${id}" data-act="nav.close">${esc(label)}</a>`),
       ...(has('schedule') && !tabs.some((t) => t[0] === 'schedule') ? [`<a href="#/schedule" data-act="nav.close">${esc(T('navSchedule'))}</a>`] : []),
       ...(s.charades.enabled || s.karaoke.enabled ? [`<p class="drawer-sub">${esc(T('menuOtherGames'))}</p>`] : []),
@@ -548,6 +555,7 @@ const ICONS = {
   qr: '<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2M14 18h2v2M18 18h2v2"/>',
   send: '<path d="M4 12l16-8-6 16-2-6z"/>',
   crown: '<path d="M3 8l4 4 5-7 5 7 4-4-2 11H5z"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
 };
 const ICON = (name, cls = 'ic') => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
@@ -667,6 +675,46 @@ const VIEWS = {
           <span class="grow"><strong>${esc(m.name)}</strong>${m.me ? ' <small class="muted">(you)</small>' : ''}</span>
           <small class="${m.online ? 'active-txt' : 'muted'}">${esc(m.online ? T('teamActive') : T('teamLastSeen', { time: timeAgo(m.last_seen) }))}</small></li>`).join('')
         : `<li class="muted">${esc(T('teamEmpty'))}</li>`;
+    },
+  },
+
+  profile: {
+    render() { return `<h1 class="h1 page-title">${esc(T('profileTitle'))}</h1><div id="prof"><div class="skeleton"></div></div>`; },
+    mounted() { Poll.every('profile', () => 20, () => this.load()); },
+    unmount() { Poll.stop('profile'); },
+    async load() {
+      const box = $('#prof'); if (!box) return Poll.stop('profile');
+      if (box.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
+      const d = await DB.player.profile(App.token);
+      const t = App.team(d.team_id), n = d.now_on || {}, l = d.lms || {}, h = d.hunt, k = d.karaoke || {};
+      const now = [
+        ...(n.activities || []).map((a) => `<li><span class="tag tag-live">Live</span> ${esc(a)}</li>`),
+        n.hunt ? `<li><a href="#/hunt">Treasure hunt is on</a></li>` : '',
+        n.charades ? `<li><a href="#/charades">Charades is on</a></li>` : '',
+        n.karaoke ? `<li><a href="#/karaoke">Karaoke: ${esc(n.karaoke.singer || 'someone')} is singing ${esc(n.karaoke.title || '')}</a></li>` : '',
+        ...(n.rooms || []).map((r) => `<li><a href="#/lms/${esc(r.code)}">Last Man Standing: ${esc(r.name)} (${r.status === 'live' ? 'playing' : 'lobby'})</a></li>`),
+      ].filter(Boolean);
+      box.innerHTML = `<section class="card prof-hero" style="--c:${esc(t ? t.color : '#888')};--ink:${inkFor(t ? t.color : '#888')}">
+          ${ICON('user', 'ic big')}<div><h2 class="h1">${esc(d.name)}</h2><p>${t ? `<a href="#/team/${t.id}" class="plain-link">Team ${esc(t.name)}</a>` : 'No team'} · joined ${esc(new Date(d.joined).toLocaleDateString([], { day: 'numeric', month: 'short' }))}</p></div></section>
+        <div class="stat-row">
+          <div class="stat"><span>My points</span><strong>${d.points}</strong></div>
+          <div class="stat"><span>MVP rank</span><strong>${d.rank ? ordinal(d.rank) : '–'}</strong></div>
+          <div class="stat"><span>Last Man wins</span><strong>${l.won || 0}<small>/${l.played || 0}</small></strong></div></div>
+        <section class="card"><h2 class="h3">Happening now</h2>${now.length ? `<ul class="list prof-now">${now.join('')}</ul>` : '<p class="muted">Nothing live right now.</p>'}</section>
+        <section class="card"><h2 class="h3">Games I've played</h2><ul class="list">
+          <li><span class="grow"><strong>Last Man Standing</strong><br><small class="muted">${l.played || 0} game(s) · ${l.won || 0} won · ${l.knockouts || 0} knock-out(s)</small></span></li>
+          ${(l.recent || []).map((g) => `<li><small class="grow">${esc(g.room)}${g.role === 'bad' ? ' (bad egg)' : ''}</small><span class="tag ${g.won ? 'tag-live' : ''}">${g.won ? 'Won' : g.place ? ordinal(g.place) + ' place' : 'played'}</span></li>`).join('')}
+          ${h ? `<li><span class="grow"><strong>Treasure hunt</strong> (my team)<br><small class="muted">${h.done ? 'Finished!' : `${h.step}/${h.total} clues`}</small></span></li>` : ''}
+          ${k.songs ? `<li><span class="grow"><strong>Karaoke</strong><br><small class="muted">${k.songs} song(s)${k.avg ? ` · average rating ${k.avg}/10` : ''}</small></span></li>` : ''}
+          ${(d.by_game || []).map((g) => `<li><span class="grow">${esc(g.game)}</span><span class="pts ${g.points < 0 ? 'neg' : ''}">${g.points > 0 ? '+' : ''}${g.points} ${esc(T('pointsUnit'))}</span></li>`).join('')}
+        </ul>${!(d.by_game || []).length ? '<p class="muted small">Points you win in any game show up here.</p>' : ''}</section>
+        <section class="card"><h2 class="h3">Change my name</h2>
+          <form class="row-form" data-submit="profile.name"><label class="field-label" for="pf-name">Name</label><input class="input" id="pf-name" name="name" maxlength="30" value="${esc(d.name)}" autocomplete="name"/>
+          <small class="hint">${esc(T('profileNameNote'))}</small><div class="btn-row"><button class="btn btn-primary">Save name</button></div></form></section>
+        <section class="card"><h2 class="h3">Change my PIN</h2>
+          <form class="row-form" data-submit="profile.pin"><div class="grid2"><div class="field"><label class="field-label" for="pf-old">Current PIN</label><input class="input pin" id="pf-old" name="old" inputmode="numeric" maxlength="8" autocomplete="off"/></div>
+          <div class="field"><label class="field-label" for="pf-new">New PIN</label><input class="input pin" id="pf-new" name="pin" inputmode="numeric" maxlength="8" autocomplete="off"/></div></div>
+          <div class="btn-row"><button class="btn btn-ghost">Change PIN</button></div></form></section>`;
     },
   },
 
@@ -808,7 +856,23 @@ const ACTIONS = {
     if (typeof AdminApp !== 'undefined' && AdminApp.section === 'hunt' && !$('#admin').hidden) AdminApp.redraw();
   }),
 };
-const SUBMITS = { join: (form, btn) => guard(btn, () => App.join(form)) };
+const SUBMITS = {
+  join: (form, btn) => guard(btn, () => App.join(form)),
+  'profile.name': (form, btn) => guard(btn, async () => {
+    const v = form.name.value.trim(); if (v.length < 2) return toast('Type your name.', 'error');
+    if (App.me && v === App.me.name) return toast('That is already your name.', 'info');
+    if (!(await confirmBox(`Change your name to "${v}"? From now on you sign in with this name and the same PIN.`, 'Change name'))) return;
+    const r = await DB.player.updateProfile(App.token, v, '', '');
+    App.me = { ...App.me, ...r.player }; LS.set('hh:me', App.me); App.renderNav();
+    document.activeElement.blur(); toast(`Done! You are now ${r.player.name}.`, 'good', 4500); VIEWS.profile.load();
+  }),
+  'profile.pin': (form, btn) => guard(btn, async () => {
+    const n = Settings.get().signin.pinLength;
+    if (!/^\d+$/.test(form.pin.value) || form.pin.value.length !== n) return toast(`Your new PIN should be ${n} digits.`, 'error');
+    await DB.player.updateProfile(App.token, '', form.old.value, form.pin.value);
+    form.old.value = ''; form.pin.value = ''; document.activeElement.blur(); toast('PIN changed. Use the new PIN next time you sign in.', 'good', 4500);
+  }),
+};
 const CHANGES = {};
 
 document.addEventListener('click', (e) => {

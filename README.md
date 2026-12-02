@@ -12,7 +12,7 @@ The site is plain files hosted on GitHub Pages. Everything else (players, scores
 | `style.css` | All colours and layout |
 | `supabase.js` | Everything that talks to the database. **Your project URL and key go here.** |
 | `script.js` | Sign-in, team colours, home, scoreboard, schedule, info pages, winner reveal, default settings |
-| `lms.js` | Last Man Standing |
+| `lms.js` | Last Man Standing (tokens, rounds, abilities, nicknames) |
 | `hunt.js` | Treasure hunt |
 | `games.js` | "Other online games" in the menu: Charades and Karaoke (player screens and their admin sections) |
 | `KARAOKE-SYNCED-LYRICS.md` | How karaoke lyrics sync to the music, and where they come from |
@@ -65,6 +65,23 @@ Do this straight away, before sharing the link:
 - **Typos:** "Typos allowed in passwords" (0, 1 or 2 letters, default 1). Passwords shorter than 5 letters must always be exact. Capitals, spaces and punctuation are always ignored, and `|` still separates accepted answers.
 - **Complaints:** after a wrong password the Navigator can send it to the admins. Every signed-in admin gets an alert bar with a sound on *any* screen (the player app or the dashboard) showing the team, the question, what they typed and the accepted answers, with **Accept** (the team moves on at once) and **Reject** (the team is told). The 30-second lock still runs; the team may keep trying meanwhile. If the team has already moved on, Accept changes nothing.
 - After the last password the team sees "Finished! Go find your person" and their final riddle. The hunt never awards points by itself: enter the winners in **Scores**.
+
+## Last Man Standing (version 4)
+
+- **Tokens:** every attack costs 1 token and takes 1 life. Starting tokens are half the players (at least 4, at most 10) unless the room creator sets a number. Everyone gets +1 token each round.
+- **Timed rounds:** 45, 60, 90 or 120 seconds, chosen by the room creator. There's no limit on rounds: the game ends the moment one regular player is left.
+- **Abilities:** each round every regular player is dealt 2 of **Shield** (blocks the first attack this round), **Redirect** (the first attack this round bounces back to the attacker) and **Supply drop** (+2 tokens), and picks 1. Unused abilities expire at the end of the round.
+- **Investigate:** once per game, learn whether one player is a bad egg. Only you see the result, 60 seconds later.
+- **Trade:** 3 tokens for 1 life, as often as you can afford it.
+- **Bad eggs:** attacking one bounces back. The attacker sees exactly the same message as hitting a Redirect, so nobody can tell which it was. Bad eggs get tokens and can trade, but get no abilities and can't investigate.
+- **Hidden information:** other players' lives are never shown. The feed names whoever is on the receiving end ("Someone attacked Tobi", "Tobi is out!"), never who did it. Investigate shows only "Someone used Investigate."
+- **No hiding:** when 3 or fewer regular players are left, anyone who doesn't attack during a round loses a life. If that would knock everyone out, the player who attacked most recently survives. The room creator can switch this off.
+- **Nicknames:** the room creator switches them on or off (also from the lobby). Joins are announced with the nickname. Real names, roles and stats are shown on the end screen; admins can always see who is who.
+- Every default is in **Admin → Last Man Standing**.
+
+## My profile (menu ☰)
+
+Shows the player's name, team, points, MVP rank, games played and won, and what is live right now. Players can change their name (it's also their sign-in name) and their PIN without signing out.
 
 ## Other online games (menu ☰)
 
