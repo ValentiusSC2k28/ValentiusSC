@@ -3,7 +3,7 @@
  * The database decides who is an admin; hiding screens here is only tidiness.
  *
  * Sections: Overview · Scores · Activity · Games · Teams · Players ·
- * Last Man Standing · Treasure Hunt · Pages & tiles · Appearance · Text ·
+ * Last Man Standing · Treasure Hunt · Charades · Karaoke (games.js) · Pages & tiles · Appearance · Text ·
  * Admins · Settings · Danger zone
  */
 
@@ -320,18 +320,20 @@ const ADMIN = {
     label: 'Treasure hunt',
     intro: 'Write every clue, question, password, hint and final riddle here, print the QR codes, then run the hunt and watch the race. Players never see this page.',
     async render() {
-      const [steps, cards, finals, decoys, teamsRows, state, players] = await Promise.all([
-        DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_cards').list('id'), DB.table('hh_hunt_finals').list('team_id'),
+      const [steps, codes, finals, decoys, teamsRows, state, players, appeals] = await Promise.all([
+        DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_codes').list('slot'), DB.table('hh_hunt_finals').list('team_id'),
         DB.table('hh_hunt_decoys').list('id'), DB.table('hh_hunt_teams').list('team_id'), DB.table('hh_state').list('key'), DB.table('hh_players').list('name'),
+        DB.table('hh_hunt_appeals').list('id', false, (q) => q.limit(30)),
       ]);
       steps.sort((a, b) => a.sort - b.sort || a.id - b.id);
-      AdminApp.cache.hunt = { steps, cards, finals, decoys };
+      codes.sort((a, b) => a.slot - b.slot || a.id - b.id);
+      AdminApp.cache.hunt = { steps, codes, finals, decoys };
       const hs = (state.find((s) => s.key === 'hunt') || {}).value || {};
       const active = steps.filter((s) => s.active), total = active.length;
-      const pname = Object.fromEntries(players.map((p) => [p.id, p.name]));
       const nav = SET.get('hunt.navigatorName') || 'Navigator';
-      const card = (step, team) => cards.find((c) => c.step_id === step && c.team_id === team) || null;
-      const stageWord = { find: 'looking for the code', question: 'answering the question', done: 'finished, finding their person' };
+      const stageWord = { find: 'looking for a code', question: 'answering a question', done: 'finished, finding their person' };
+      const codeById = Object.fromEntries(codes.map((c) => [c.id, c]));
+      const stepNo = (id) => { const i = active.findIndex((s) => s.id === id); return i < 0 ? '–' : i + 1; };
 
       const run = box('Run the hunt', `<p>Status: <strong>${esc(hs.status || 'not started')}</strong>${hs.starts_at ? ` · started ${esc(fmtTime(hs.starts_at))}` : ''} · ${total} active clue step${total === 1 ? '' : 's'}</p>
         <form class="inline-form" data-submit="adm.huntStart"><div class="field"><label class="field-label" for="h-delay">Countdown before the start (seconds)</label><input class="input short" id="h-delay" name="delay" type="number" min="0" value="10"/></div>
@@ -340,44 +342,65 @@ const ADMIN = {
           <button class="btn" data-act="adm.huntState" data-s="ended">End the hunt</button><button class="btn btn-ghost" data-act="adm.huntResetAll">Reset every team's progress</button></div>
         <p class="muted small">Teams choose their ${esc(nav)} before or after the start. Points are not given automatically: enter the winners in Scores.</p>`);
 
+      const pending = appeals.filter((a) => a.status === 'pending');
+      const appealRow = (a) => { const t = App.team(a.team_id), c = codeById[a.code_id];
+        return `<li class="appeal ${a.status}"><div class="grow"><strong><span class="dot" style="background:${esc(t ? t.color : '#999')}"></span> ${esc(t ? t.name : '?')}</strong> · step ${stepNo(a.step_id)}${c ? `, code ${c.slot}` : ''} · ${esc(a.player_name)} <small class="muted">${esc(fmtTime(a.created_at))}</small>
+          ${c ? `<br><small class="muted">Question:</small> ${esc(c.question)}` : ''}
+          <br><small class="muted">They typed:</small> <strong>“${esc(a.answer)}”</strong> · <small class="muted">Accepted:</small> ${esc(c ? c.answer || '(anything)' : '?')}</div>
+          ${a.status === 'pending' ? `<div class="btn-row"><button class="btn small btn-gold" data-act="adm.appeal" data-id="${a.id}" data-ok="1">Accept</button><button class="btn small btn-ghost" data-act="adm.appeal" data-id="${a.id}" data-ok="0">Reject</button></div>`
+            : `<span class="tag">${esc(a.status)}${a.reviewed_by ? ' · ' + esc(a.reviewed_by.split('@')[0]) : ''}</span>`}</li>`; };
+      const appealsBox = box(`Complaints${pending.length ? ` (${pending.length} waiting)` : ''}`, `<p class="muted small">When a password is marked wrong, the ${esc(nav)} can complain. Accept = the team moves on to its next clue straight away. Reject = the team is told. You also get these alerts on any screen while you are signed in as an admin.</p>
+        ${appeals.length ? `<ul class="list appeals">${appeals.map(appealRow).join('')}</ul>` : '<p class="muted">No complaints yet.</p>'}`, pending.length ? 'id="appeals-box" data-alert="1"' : 'id="appeals-box"');
+
       const progress = box('Teams right now', `<div class="table-wrap"><table class="table"><thead><tr><th>Team</th><th>${esc(nav)}</th><th>Clues</th><th>Now</th><th>Hints</th><th>Wrong scans</th><th></th></tr></thead><tbody>
         ${App.teams.map((t) => { const p = teamsRows.find((x) => x.team_id === t.id) || { step: 0, stage: 'find', hints_used: 0, wrong_scans: 0 };
           const locked = p.locked_until && Date.parse(p.locked_until) > Date.now();
+          const code = p.code_id && codeById[p.code_id];
           return `<tr><td class="nowrap"><span class="dot" style="background:${esc(t.color)}"></span> ${esc(t.name)}</td>
             <td><select class="input small" data-change="adm.navSet" data-team="${t.id}"><option value="">— none —</option>${players.filter((x) => x.team_id === t.id).map((x) => `<option value="${x.id}" ${x.id === p.navigator_player ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
-            <td>${Math.min(p.step, total)}/${total}</td><td><small>${esc(stageWord[p.stage] || p.stage)}${locked ? ' · <span class="tag">locked</span>' : ''}</small></td><td>${p.hints_used}</td><td>${p.wrong_scans}</td>
+            <td>${Math.min(p.step, total)}/${total}</td><td><small>${esc(stageWord[p.stage] || p.stage)}${code ? ` (code ${code.slot})` : ''}${locked ? ' · <span class="tag">locked</span>' : ''}${p.last_wrong && p.stage === 'question' ? `<br>last try: “${esc(p.last_wrong)}”` : ''}</small></td><td>${p.hints_used}</td><td>${p.wrong_scans}</td>
             <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="back" title="Go back one clue">◀ Back</button>
               <button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="advance" title="Skip to the next clue">Next ▶</button>
-              ${p.stage === 'find' ? `<button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="scanned" title="Count the QR code as scanned">Mark scanned</button>` : ''}
+              ${p.stage === 'find' ? `<button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="scanned" title="Give the team a free code at this step">Mark scanned</button>` : ''}
               ${locked ? `<button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="unlock">Unlock</button>` : ''}
               <button class="btn small btn-ghost" data-act="adm.huntTeam" data-team="${t.id}" data-do="reset" data-confirm="Start ${esc(t.name)} again from Clue 1?">Reset</button></td></tr>`; }).join('')}
         </tbody></table></div><p class="muted small">Changing the ${esc(nav)} here lets that player's next phone take over (useful if a battery dies).</p>`);
 
       const settings = box('Hunt settings', `<div class="set-grid">${F('Hunt shown in the app', 'hunt.enabled', 'bool')}${F('Name for the team\'s scanning phone', 'hunt.navigatorName', 'text', 'e.g. Navigator, Pathfinder, Compass Keeper')}
         ${F('Hint cost (points)', 'hunt.hintCost', 'number')}${F('Wrong QR code penalty (points, every scan)', 'hunt.wrongScanPenalty', 'number')}${F('Decoy QR code penalty (points)', 'hunt.decoyPenalty', 'number')}
-        ${F('Lock after a wrong password (seconds)', 'hunt.wrongAnswerLockSeconds', 'number')}${F('Show the live race', 'hunt.showRace', 'bool')}${F('In-app camera scanner', 'hunt.cameraScan', 'bool')}</div>${saveBtn()}`);
+        ${F('Lock after a wrong password (seconds)', 'hunt.wrongAnswerLockSeconds', 'number')}
+        ${F('Typos allowed in passwords (letters)', 'hunt.typoTolerance', 'number', '0 = exact, 1 or 2 = that many wrong letters allowed. Passwords shorter than 5 letters must always be exact.')}
+        ${F('Navigator can complain about a wrong password', 'hunt.complaints', 'bool')}
+        ${F('Show the live race', 'hunt.showRace', 'bool')}${F('In-app camera scanner', 'hunt.cameraScan', 'bool')}</div>${saveBtn()}`);
 
-      const stepsHtml = steps.map((s, i) => `<details class="step-box" ${AdminApp.cache.openStep === s.id ? 'open' : ''} data-step="${s.id}">
-          <summary><strong>Clue step ${s.active ? active.indexOf(s) + 1 : '–'}</strong> ${s.label ? '· ' + esc(s.label) : ''} ${s.active ? '' : '<span class="tag">off</span>'}<span class="grow"></span><small class="muted">tap to edit</small></summary>
-          <form class="row-form" data-submit="adm.stepSave" data-id="${s.id}"><div class="grid2"><div class="field"><label class="field-label">Step name (admins only)</label><input class="input" name="label" value="${esc(s.label)}" placeholder="e.g. Library"/></div>
-            <div class="btn-row"><label class="switch"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}/> In use</label></div></div>
+      const codeForm = (c) => { const t = c.claimed_by && App.team(c.claimed_by);
+        return `<form class="row-form code-form ${t ? 'claimed' : ''}" data-submit="adm.codeSave" data-id="${c.id}" ${t ? `style="--c:${esc(t.color)}"` : ''}>
+          <div class="card-head"><strong>Code ${c.slot}</strong>${t ? `<span class="tag" style="background:${esc(t.color)};color:${inkFor(t.color)}">used by ${esc(t.name)}</span>` : c.active ? '<span class="tag tag-free">free</span>' : '<span class="tag">off</span>'}<span class="grow"></span><span class="code">${esc(c.short_code)}</span></div>
+          <div class="field"><label class="field-label">Question shown after scanning this code</label><textarea class="input" name="question" rows="2">${esc(c.question)}</textarea></div>
+          <div class="grid2"><div class="field"><label class="field-label">Password(s). Separate options with |</label><input class="input" name="answer" value="${esc(c.answer)}"/></div>
+            <div class="field"><label class="field-label">Where it is stuck (admins only)</label><input class="input" name="place" value="${esc(c.place)}"/></div></div>
+          <div class="btn-row"><label class="switch"><input type="checkbox" name="active" ${c.active ? 'checked' : ''}/> In use</label><span class="grow"></span>
+            ${t ? `<button type="button" class="btn small btn-ghost" data-act="adm.codeFree" data-id="${c.id}" title="Let another team use this code">Make free again</button>` : ''}
+            <button type="button" class="btn small btn-ghost" data-act="adm.codeCopy" data-id="${c.id}">Copy to every code in this step</button>
+            <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_codes" data-id="${c.id}" data-confirm="Delete Code ${c.slot}? Its printed QR code will stop working.">Delete</button>
+            <button class="btn small btn-primary">Save</button></div></form>`; };
+
+      const stepsHtml = steps.map((s, i) => { const sc = codes.filter((c) => c.step_id === s.id), used = sc.filter((c) => c.claimed_by).length;
+        return `<details class="step-box" ${AdminApp.cache.openStep === s.id ? 'open' : ''} data-step="${s.id}">
+          <summary><strong>Clue step ${s.active ? active.indexOf(s) + 1 : '–'}</strong> ${s.label ? '· ' + esc(s.label) : ''} ${s.active ? '' : '<span class="tag">off</span>'}<span class="grow"></span><small class="muted">${sc.length} code${sc.length === 1 ? '' : 's'}${used ? ` · ${used} used` : ''}</small></summary>
+          <form class="row-form" data-submit="adm.stepSave" data-id="${s.id}">
+            <div class="field"><label class="field-label">Clue (every team sees this same clue)</label><textarea class="input" name="clue" rows="3">${esc(s.clue)}</textarea></div>
+            <div class="grid2"><div class="field"><label class="field-label">Hint for the clue (optional, costs points)</label><input class="input" name="hint" value="${esc(s.hint)}"/></div>
+              <div class="field"><label class="field-label">Step name (admins only)</label><input class="input" name="label" value="${esc(s.label)}" placeholder="e.g. Library"/></div></div>
+            <div class="btn-row"><label class="switch"><input type="checkbox" name="hint_on" ${s.hint_on ? 'checked' : ''}/> Hint available</label><label class="switch"><input type="checkbox" name="active" ${s.active ? 'checked' : ''}/> Step in use</label></div>
             <div class="btn-row"><button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_steps" data-id="${s.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>Move up</button>
             <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_hunt_steps" data-id="${s.id}" data-dir="1" ${i === steps.length - 1 ? 'disabled' : ''}>Move down</button>
-            <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_steps" data-id="${s.id}" data-confirm="Delete this step and all 5 of its QR codes?">Delete step</button><span class="grow"></span><button class="btn small btn-primary">Save step</button></div></form>
-          ${App.teams.map((t) => { const c = card(s.id, t.id); if (!c) return `<p class="muted small">No card for ${esc(t.name)} yet. Reload this page.</p>`; return `
-            <form class="row-form team-card-form" data-submit="adm.cardSave" data-id="${c.id}" style="--c:${esc(t.color)}">
-              <div class="card-head"><strong><span class="dot" style="background:${esc(t.color)}"></span> Team ${esc(t.name)}</strong><span class="code">Code ${esc(c.short_code)}</span></div>
-              <div class="field"><label class="field-label">Clue that leads to this QR code</label><textarea class="input" name="clue" rows="2">${esc(c.clue)}</textarea></div>
-              <div class="grid2"><div class="field"><label class="field-label">Hint for the clue (optional)</label><input class="input" name="hint" value="${esc(c.hint)}"/></div>
-                <div class="field"><label class="field-label">Where the code is stuck (admins only)</label><input class="input" name="place" value="${esc(c.place)}"/></div></div>
-              <div class="field"><label class="field-label">Question shown after scanning</label><textarea class="input" name="question" rows="2">${esc(c.question)}</textarea></div>
-              <div class="field"><label class="field-label">Password(s): the correct answer. Separate options with |</label><input class="input" name="answer" value="${esc(c.answer)}"/></div>
-              <div class="btn-row"><label class="switch"><input type="checkbox" name="hint_on" ${c.hint_on ? 'checked' : ''}/> Hint available</label><span class="grow"></span>
-                <button type="button" class="btn small btn-ghost" data-act="adm.cardCopy" data-id="${c.id}" data-what="question">Copy question + password to all teams</button>
-                <button type="button" class="btn small btn-ghost" data-act="adm.cardCopy" data-id="${c.id}" data-what="clue">Copy clue + hint to all teams</button>
-                <button class="btn small btn-primary">Save</button></div></form>`; }).join('')}
-        </details>`).join('');
-      const stepsBox = box(`Clue steps (${total} in use)`, `<p class="muted small">Each step has its own QR code for every team, so teams can share a location without sharing codes. Steps run in this order. Answers ignore capitals, spaces and punctuation; if you leave the password empty, any answer unlocks the next clue.</p>
+            <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_steps" data-id="${s.id}" data-confirm="Delete this step and all ${sc.length} of its QR codes?">Delete step</button><span class="grow"></span><button class="btn small btn-primary">Save clue</button></div></form>
+          <p class="field-label codes-title">QR codes at this step</p>
+          ${sc.map(codeForm).join('') || '<p class="muted small">No codes yet.</p>'}
+          <div class="btn-row"><button class="btn small btn-gold" data-act="adm.codeAdd" data-step="${s.id}">+ Add a code to this step</button></div>
+        </details>`; }).join('');
+      const stepsBox = box(`Clue steps (${total} in use)`, `<p class="muted small">Each step has one clue for everyone and a pool of QR codes (one per team to start with). Any team on that step can use any free code; once a team uses a code, other teams get "taken, find another" with no penalty. Each code has its own question and password. Codes from other steps and decoys cost points. Answers ignore capitals, spaces and punctuation; an empty password accepts any answer.</p>
         ${stepsHtml || '<p class="muted">No steps yet.</p>'}<div class="btn-row"><button class="btn btn-gold" data-act="adm.stepAdd">+ Add a clue step</button><button class="btn" data-act="adm.qrSheet">Print all QR codes</button></div>`);
 
       const finalsBox = box('Final riddle: who to snap with', `<p class="muted small">Shown after a team's last password, with "Finished! Go find your person". Each team can have a different committee member.</p>
@@ -387,7 +410,7 @@ const ADMIN = {
           <div class="field"><label class="field-label">Hint (optional)</label><input class="input" name="hint" value="${esc(f.hint)}"/></div>
           <div class="btn-row"><label class="switch"><input type="checkbox" name="hint_on" ${f.hint_on ? 'checked' : ''}/> Hint available</label><span class="grow"></span><button class="btn small btn-primary">Save</button></div></form>`; }).join('')}`);
 
-      const decoysBox = box(`Decoy QR codes (${decoys.filter((d) => d.active).length} in use)`, `<p class="muted small">Scanning a decoy costs the team the decoy penalty. Leave the message empty for the standard "not the clue you are looking for".</p>
+      const decoysBox = box(`Decoy QR codes (${decoys.filter((d) => d.active).length} in use)`, `<p class="muted small">Scanning a decoy costs the team the decoy penalty, every time. Leave the message empty for the standard "not the clue you are looking for".</p>
         ${decoys.map((d) => `<form class="row-form" data-submit="adm.decoySave" data-id="${d.id}"><div class="card-head"><strong>${esc(d.label || 'Decoy')}</strong><span class="code">Code ${esc(d.short_code)}</span></div>
           <div class="grid3"><div class="field"><label class="field-label">Name (admins only)</label><input class="input" name="label" value="${esc(d.label)}"/></div>
           <div class="field"><label class="field-label">Where it is (admins only)</label><input class="input" name="place" value="${esc(d.place)}"/></div>
@@ -396,7 +419,7 @@ const ADMIN = {
           <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_hunt_decoys" data-id="${d.id}">Delete</button><button class="btn small btn-primary">Save</button></div></form>`).join('')}
         <button class="btn btn-gold" data-act="adm.decoyAdd">+ Add a decoy</button>`);
 
-      return run + progress + stepsBox + finalsBox + decoysBox + settings;
+      return appealsBox + run + progress + stepsBox + finalsBox + decoysBox + settings;
     },
   },
 
@@ -485,7 +508,8 @@ const ADMIN = {
         ['logout', 'Log everyone out', 'Everyone signs in again with their name and PIN. Teams stay the same.'],
         ['logout-repick', 'Log everyone out and let them re-pick teams', 'Everyone signs in again and chooses their team colour. Use this after testing.'],
         ['rooms', 'Delete all game rooms', 'Ends every Last Man Standing room.'],
-        ['hunt', 'Reset hunt progress', 'Every team starts again from Clue 1 and chooses a new Navigator. Clues stay.'], ['announcements', 'Delete all announcements', ''], ['players', 'Delete all players', 'Everyone has to sign up again.']];
+        ['hunt', 'Reset hunt progress', 'Every team starts again from Clue 1 and chooses a new Navigator. Every code becomes free again and complaints are cleared. Clues stay.'],
+        ['charades', 'Reset Charades', 'Every word can come up again. Words stay.'], ['karaoke', 'Reset Karaoke', 'Deletes all ratings and marks every song as not sung. Songs stay.'], ['announcements', 'Delete all announcements', ''], ['players', 'Delete all players', 'Everyone has to sign up again.']];
       return box('Reset', `<ul class="list">${items.map(([k, l, d]) => `<li><span class="grow"><strong>${esc(l)}</strong><br><small class="muted">${esc(d)}</small></span><button class="btn small btn-coral" data-act="adm.reset" data-what="${k}" data-label="${esc(l)}">${esc(l)}</button></li>`).join('')}</ul>`);
     },
   },
@@ -600,28 +624,41 @@ Object.assign(ACTIONS, {
   'adm.stepAdd': (el) => guard(el, async () => {
     const steps = AdminApp.cache.hunt.steps;
     const s = await DB.table('hh_hunt_steps').insert({ label: '', sort: (steps.length ? Math.max(...steps.map((x) => x.sort)) : 0) + 1 });
-    AdminApp.cache.openStep = s && s.id; adminDone('Step added, with a QR code for every team.');
+    AdminApp.cache.openStep = s && s.id; adminDone('Step added, with one QR code per team. Add more codes if you like.');
   }),
-  'adm.cardCopy': async (el) => {
-    const c = AdminApp.cache.hunt.cards.find((x) => x.id === Number(el.dataset.id)); if (!c) return;
-    const form = el.closest('form'); const what = el.dataset.what;
-    const patch = what === 'question' ? { question: form.question.value, answer: form.answer.value } : { clue: form.clue.value, hint: form.hint.value, hint_on: form.hint_on.checked };
-    if (!(await confirmBox(what === 'question' ? 'Give every team this same question and password for this step?' : 'Give every team this same clue and hint for this step?', 'Copy to all'))) return;
+  'adm.codeAdd': (el) => guard(el, async () => {
+    const step = Number(el.dataset.step), sc = AdminApp.cache.hunt.codes.filter((c) => c.step_id === step);
+    await DB.table('hh_hunt_codes').insert({ step_id: step, slot: (sc.length ? Math.max(...sc.map((c) => c.slot)) : 0) + 1 });
+    AdminApp.cache.openStep = step; adminDone('Code added. Remember to print it.');
+  }),
+  'adm.codeFree': async (el) => {
+    const c = AdminApp.cache.hunt.codes.find((x) => x.id === Number(el.dataset.id)); if (!c) return;
+    if (!(await confirmBox('Make this code free again so another team can use it? The team that used it keeps its progress.', 'Make free'))) return;
     AdminApp.cache.openStep = c.step_id;
-    guard(el, async () => { await DB.table('hh_hunt_cards').update({ step_id: c.step_id }, patch); adminDone('Copied to every team.'); });
+    guard(el, async () => { await DB.table('hh_hunt_codes').update({ id: c.id }, { claimed_by: null, claimed_at: null }); adminDone('Code is free again.'); });
   },
+  'adm.codeCopy': async (el) => {
+    const c = AdminApp.cache.hunt.codes.find((x) => x.id === Number(el.dataset.id)); if (!c) return;
+    const form = el.closest('form');
+    if (!(await confirmBox('Give every code in this step this same question and password?', 'Copy to all'))) return;
+    AdminApp.cache.openStep = c.step_id;
+    guard(el, async () => { await DB.table('hh_hunt_codes').update({ step_id: c.step_id }, { question: form.question.value, answer: form.answer.value }); adminDone('Copied to every code in this step.'); });
+  },
+  'adm.appeal': (el) => guard(el, async () => { const msg = await DB.admin.appeal(Number(el.dataset.id), el.dataset.ok === '1'); AdminAlerts.check(); adminDone(msg); }),
   'adm.decoyAdd': (el) => guard(el, async () => { await DB.table('hh_hunt_decoys').insert({ label: 'Decoy ' + (AdminApp.cache.hunt.decoys.length + 1) }); adminDone('Decoy added.'); }),
   'adm.qrSheet': (el) => guard(el, async () => {
     if (!window.QRCode) await new Promise((res, rej) => { const s = document.createElement('script'); s.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js'; s.onload = res; s.onerror = () => rej(new Error('Could not load the QR maker.')); document.head.appendChild(s); });
-    const [steps, cards, decoys] = await Promise.all([DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_cards').list('id'), DB.table('hh_hunt_decoys').list('id')]);
+    const [steps, codes, decoys] = await Promise.all([DB.table('hh_hunt_steps').list('sort'), DB.table('hh_hunt_codes').list('slot'), DB.table('hh_hunt_decoys').list('id')]);
     const active = steps.filter((s) => s.active).sort((a, b) => a.sort - b.sort || a.id - b.id);
     const base = location.origin + location.pathname;
     const items = [];
-    active.forEach((s, i) => App.teams.forEach((t) => { const c = cards.find((x) => x.step_id === s.id && x.team_id === t.id); if (c) items.push({ id: 'c' + c.id, token: c.qr_token, code: c.short_code, tag: `Step ${i + 1} · ${t.name}${c.place ? ' · ' + c.place : ''}`, color: t.color }); }));
+    const gold = Settings.get().appearance.gold;
+    active.forEach((s, i) => codes.filter((c) => c.step_id === s.id && c.active).sort((a, b) => a.slot - b.slot)
+      .forEach((c) => items.push({ id: 'c' + c.id, token: c.qr_token, code: c.short_code, tag: `Step ${i + 1} · Code ${c.slot}${c.place ? ' · ' + c.place : ''}`, color: gold })));
     decoys.filter((d) => d.active).forEach((d) => items.push({ id: 'd' + d.id, token: d.qr_token, code: d.short_code, tag: `${d.label || 'Decoy'}${d.place ? ' · ' + d.place : ''}`, color: '#999999' }));
     const area = $('#print-area');
     area.innerHTML = `<div class="print-bar"><button class="btn btn-primary" onclick="window.print()">Print</button><button class="btn btn-ghost" onclick="document.body.classList.remove('printing')">Close</button>
-      <span>${items.length} codes. The small label in the corner is for admins (step, team, place). Cut along the dashed lines.</span></div>
+      <span>${items.length} codes. The small label in the corner is for admins (step, code number, place). Cut along the dashed lines.</span></div>
       <div class="qr-grid">${items.map((it) => `<div class="qr-card"><small class="qr-tag" style="border-color:${esc(it.color)}">${esc(it.tag)}</small><div class="qr" id="qr-${it.id}"></div><strong>${esc(Settings.get().app.name)}</strong><span>Scan me, or type <b>${esc(it.code)}</b></span></div>`).join('')}</div>`;
     items.forEach((it) => new QRCode(document.getElementById('qr-' + it.id), { text: `${base}?s=${it.token}`, width: 190, height: 190, correctLevel: QRCode.CorrectLevel.M }));
     document.body.classList.add('printing');
@@ -701,8 +738,8 @@ Object.assign(SUBMITS, {
     if (!(await confirmBox(`Start the treasure hunt for every team in ${Number(form.delay.value) || 0} seconds?`, 'Start'))) return;
     guard(btn, async () => { await DB.admin.huntState('live', Number(form.delay.value), 0); adminDone('Hunt started.'); });
   },
-  'adm.stepSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_steps').update({ id: Number(form.dataset.id) }, formRow(form, ['label', 'active'])); AdminApp.cache.openStep = Number(form.dataset.id); adminDone('Step saved.'); }),
-  'adm.cardSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_cards').update({ id: Number(form.dataset.id) }, formRow(form, ['clue', 'hint', 'hint_on', 'question', 'answer', 'place'])); toast('Saved.', 'good'); }),
+  'adm.stepSave': (form, btn) => guard(btn, async () => { AdminApp.cache.openStep = Number(form.dataset.id); await DB.table('hh_hunt_steps').update({ id: Number(form.dataset.id) }, formRow(form, ['label', 'clue', 'hint', 'hint_on', 'active'])); AdminApp.cache.openStep = Number(form.dataset.id); adminDone('Step saved.'); }),
+  'adm.codeSave': (form, btn) => guard(btn, async () => { const c = AdminApp.cache.hunt.codes.find((x) => x.id === Number(form.dataset.id)); if (c) AdminApp.cache.openStep = c.step_id; await DB.table('hh_hunt_codes').update({ id: Number(form.dataset.id) }, formRow(form, ['question', 'answer', 'place', 'active'])); adminDone('Code saved.'); }),
   'adm.finalSave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_finals').update({ team_id: Number(form.dataset.team) }, formRow(form, ['riddle', 'hint', 'hint_on'])); toast('Saved.', 'good'); }),
   'adm.decoySave': (form, btn) => guard(btn, async () => { await DB.table('hh_hunt_decoys').update({ id: Number(form.dataset.id) }, formRow(form, ['label', 'place', 'message', 'active'])); toast('Saved.', 'good'); }),
   'adm.adminAdd': (form, btn) => guard(btn, async () => { await DB.admin.addAdmin(form.email.value.trim()); adminDone('Admin added.'); }),

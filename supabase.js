@@ -94,6 +94,14 @@ const DB = (() => {
     answer: (t, a) => rpc('hh_hunt_answer', { p_token: t, p_answer: a }),
     hint: (t) => rpc('hh_hunt_hint', { p_token: t }),
     claim: (t) => rpc('hh_hunt_claim', { p_token: t }),
+    complain: (t) => rpc('hh_hunt_complain', { p_token: t }),
+  };
+
+  // ═══ OTHER ONLINE GAMES ═══════════════════════════════════════════════════
+  const games = {
+    charades: (t) => rpc('hh_charades_view', { p_token: t }),
+    karaoke: (t, have) => rpc('hh_karaoke_view', { p_token: t, p_have: have || null }),
+    rate: (t, song, score) => rpc('hh_karaoke_rate', { p_token: t, p_song: song, p_score: score }),
   };
 
   // ═══ ADMIN ════════════════════════════════════════════════════════════════
@@ -136,8 +144,12 @@ const DB = (() => {
     roomView: (code) => rpc('hh_admin_room_view', { p_code: code }),
     huntState: (status, delay, minutes) => rpc('hh_admin_hunt_state', { p_status: status, p_delay: delay, p_minutes: minutes }),
     huntTeam: (team, action, player) => rpc('hh_admin_hunt_team', { p_team: team, p_action: action, p_player: player || null }),
+    alerts: () => rpc('hh_admin_alerts').catch(() => ({ admin: false })),
+    appeal: (id, accept) => rpc('hh_admin_appeal', { p_id: id, p_accept: !!accept }),
+    charades: (action, value) => rpc('hh_admin_charades', { p_action: action, p_value: value == null ? null : String(value) }),
+    karaoke: (action, value) => rpc('hh_admin_karaoke', { p_action: action, p_value: value == null ? null : Number(value) }),
     logout: (player, repick) => rpc('hh_admin_logout', { p_player: player || null, p_repick: !!repick }),
   };
 
-  return { get ready() { return !!client; }, rpc, table, player, pub, lms, hunt, auth, admin };
+  return { get ready() { return !!client; }, rpc, table, player, pub, lms, hunt, games, auth, admin };
 })();

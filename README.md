@@ -1,6 +1,6 @@
 # Hue & Harmony — game night app
 
-The class game-night website: team sign-in, live team scoreboard, activity centre, Last Man Standing, the treasure hunt, and an admin dashboard that controls almost everything.
+The class game-night website: team sign-in, live team scoreboard, activity centre, Last Man Standing, the treasure hunt, Charades, Karaoke, and an admin dashboard that controls almost everything.
 
 The site is plain files hosted on GitHub Pages. Everything else (players, scores, rooms, settings) lives in Supabase, on the free plan.
 
@@ -14,6 +14,8 @@ The site is plain files hosted on GitHub Pages. Everything else (players, scores
 | `script.js` | Sign-in, team colours, home, scoreboard, schedule, info pages, winner reveal, default settings |
 | `lms.js` | Last Man Standing |
 | `hunt.js` | Treasure hunt |
+| `games.js` | "Other online games" in the menu: Charades and Karaoke (player screens and their admin sections) |
+| `KARAOKE-SYNCED-LYRICS.md` | How karaoke lyrics sync to the music, and where they come from |
 | `admin.js` | The admin dashboard |
 | `setup.sql` | Run once in Supabase. Not part of the website. |
 
@@ -55,15 +57,26 @@ Do this straight away, before sharing the link:
 
 ## The treasure hunt
 
-- **Admin → Treasure hunt** holds everything: clue steps (add, remove, reorder), and for every step one card per team with its clue, optional hint, question, password(s) and a private note of where its QR code is stuck. Also: each team's final riddle (who to snap with), decoy codes, and the hunt settings.
-- **Print all QR codes** makes a sheet with one code per step per team, plus the decoys. The small corner label (for example "Step 3 · Red") tells you where each one goes. Codes never change when you edit the wording, so you can print early.
-- **The Navigator:** each team picks one phone (the first member to tap "Be our Navigator"). Only that phone can scan, type passwords and use hints. Admins can change it under "Teams right now".
-- **Rules** (all changeable in Hunt settings): a wrong or decoy QR code costs points every time; a wrong password locks the team for 30 seconds; hints cost points. A code only works for its own team at its own step.
+- **Admin → Treasure hunt** holds everything: clue steps (add, remove, reorder). Each step has **one clue and one optional hint that every team sees**, plus a **pool of QR codes** (one per team to start with; add or delete codes freely). Each code has its own question, password(s) and a private note of where it is stuck. Also: each team's final riddle (who to snap with), decoy codes, and the hunt settings.
+- **Shared codes:** any team on a step can use any free code at that step. Once a team uses a code it is taken: another team that scans it sees "Another team already used this code. Find another one nearby!" with no penalty. Admins can "Make free again" if needed.
+- **Print all QR codes** makes a sheet of every code, plus the decoys. The small corner label (for example "Step 3 · Code 2 · Library") tells you where each one goes. Codes never change when you edit the wording, so you can print early. Codes printed before this version still work.
+- **The Navigator:** each team picks one phone (the first member to tap "Be our Navigator"). Only that phone can scan, type passwords, use hints and complain. Admins can change it under "Teams right now".
+- **Rules** (all changeable in Hunt settings): a code from another step or a decoy costs points every time; a wrong password locks the team for 30 seconds; hints cost points.
+- **Typos:** "Typos allowed in passwords" (0, 1 or 2 letters, default 1). Passwords shorter than 5 letters must always be exact. Capitals, spaces and punctuation are always ignored, and `|` still separates accepted answers.
+- **Complaints:** after a wrong password the Navigator can send it to the admins. Every signed-in admin gets an alert bar with a sound on *any* screen (the player app or the dashboard) showing the team, the question, what they typed and the accepted answers, with **Accept** (the team moves on at once) and **Reject** (the team is told). The 30-second lock still runs; the team may keep trying meanwhile. If the team has already moved on, Accept changes nothing.
 - After the last password the team sees "Finished! Go find your person" and their final riddle. The hunt never awards points by itself: enter the winners in **Scores**.
+
+## Other online games (menu ☰)
+
+Both can be hidden in their admin sections.
+
+- **Charades** (Admin → Charades): paste words (one per line, optional category, shuffled). During the game pick the team that is guessing and, if you like, the actor, then tap **Next word**. Every phone shows the word in big letters, except the guessing team's phones ("No peeking!"); the chosen actor still sees it. A countdown timer and automatic "Got it" points are optional and off by default.
+- **Karaoke** (Admin → Karaoke): add songs in any order: title, artist, singer, the singer's sign-in (so they can't rate themselves), team and lyrics. Choose who is singing, tap **Music started** when the instrumental starts, then **Song finished: open rating**. Everyone sees who is singing, the lyrics and who is up next. The audience rates out of 10 (one rating each, changeable); averages appear under Past performances. Points from ratings are optional and off by default.
+- **Lyrics:** "Find synced lyrics" fills them in from LRCLIB (free, no key). Synced lyrics light up line by line on every phone; plain lyrics auto-scroll with a speed slider on each phone. Details in `KARAOKE-SYNCED-LYRICS.md`.
 
 ## Resetting test data
 
-**Admin → Danger zone**: delete all points, log everyone out, or log everyone out and let them re-pick their team colour. In **Players**, admins can change anyone's team or log out one person.
+**Admin → Danger zone**: delete all points, log everyone out, log everyone out and let them re-pick their team colour, reset hunt progress (frees every code and clears complaints), reset Charades or reset Karaoke. In **Players**, admins can change anyone's team or log out one person.
 
 ## Changing things after launch
 
@@ -86,12 +99,12 @@ Raise the version number in `index.html` (`window.HH_VERSION` and every `?v=`) s
 ### For whoever edits the code
 - **A new setting**: add its starting value to `DEFAULT_SETTINGS` in `script.js`, and one `F(...)` line in the right section of `admin.js`.
 - **New wording**: add a key to `DEFAULT_SETTINGS.text` and use `T('key')`. It appears in Admin → Text automatically.
-- **Database changes**: edit `setup.sql` and run it again. It is safe to re-run; it never deletes data.
+- **Database changes**: edit `setup.sql` and run it again. It is safe to re-run and keeps your data (version 3 moved the old per-team hunt cards into the shared code pools automatically).
 - Every piece of text shown on the page goes through `esc()`. Keep it that way.
 
 ## How it handles 150+ people on the free plan
 
-Phones don't hold a live connection. They ask the database for small updates on a timer (every 8 s on the home screen, 2 s inside a game room, 4 s in the hunt). The busiest realistic moment is about 65 small reads a second. That stays clear of the free plan's Realtime limits, which a live connection would hit with this many people.
+Phones don't hold a live connection. They ask the database for small updates on a timer (every 8 s on the home screen, 2 s inside a game room, 4 s in the hunt, 3 s on Charades and Karaoke). The busiest realistic moment is about 65 small reads a second. That stays clear of the free plan's Realtime limits, which a live connection would hit with this many people.
 
 - Game rules run inside the database, so a phone dying never breaks a game, and nobody's phone ever receives other players' roles or lives.
 - The free plan **pauses a project after a period of no activity**. Open the Supabase dashboard in the days before the event and on the morning itself.
@@ -100,3 +113,5 @@ Phones don't hold a live connection. They ask the database for small updates on 
 ## Known limits
 - Admin password-reset emails depend on Supabase's email service (see step 4).
 - The in-app camera scanner needs camera permission. If it fails, the phone's normal camera opens the code's link, or players type the short code printed under it.
+- Karaoke sync is as good as the moment an admin taps "Music started" (usually within half a second); use the ±0.5 s buttons to correct it. A phone that was asleep catches up on its next check.
+- "Find synced lyrics" needs LRCLIB to answer from the admin's phone. If it can't, paste the lyrics.

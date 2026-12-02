@@ -121,6 +121,33 @@ const DEFAULT_SETTINGS = {
     huntRaceDone: 'Finished!',
     huntOver: 'The treasure hunt is over.',
     huntPaused: 'The hunt is paused. Hold tight!',
+    huntCodesLeft: '{n} unused code(s) left for this clue. If one is taken, look for another.',
+    huntLastWrong: 'Your last try:',
+    huntComplain: 'We think this is right: tell the admins',
+    huntComplainConfirm: 'Send your last answer to the admins to check? You can still try again when the wait is over.',
+    huntComplainPending: 'An admin is checking your answer…',
+    huntComplainRejected: 'An admin checked it: that answer was not accepted.',
+    menuOtherGames: 'Other online games',
+    charadesTitle: 'Charades',
+    charadesTagline: 'Act it out. No words, no sounds!',
+    charadesWaiting: 'Waiting for the next word…',
+    charadesGuessing: 'Now guessing: Team {team}',
+    charadesNoPeek: 'Your team is guessing. No peeking!',
+    charadesYouAct: 'You are acting! Do not say the word.',
+    charadesActor: 'Acting: {name}',
+    charadesOff: 'Charades is not on right now.',
+    karaokeTitle: 'Karaoke',
+    karaokeTagline: 'Sing your heart out. Everyone else rates.',
+    karaokeNow: 'Now singing',
+    karaokeNone: 'No one is singing yet. Stay tuned!',
+    karaokeUpNext: 'Up next',
+    karaokePast: 'Past performances',
+    karaokeRate: 'Rate {singer} out of 10',
+    karaokeRated: 'You gave {n}/10. Tap another number to change it.',
+    karaokeYouSing: 'This is you! Others will rate your performance.',
+    karaokeNoLyrics: 'No lyrics for this song.',
+    karaokeSpeed: 'Scroll speed',
+    karaokeOff: 'Karaoke is not on right now.',
     teamTitle: 'Team {team}',
     teamCount: '{n} players · {online} active now',
     teamActive: 'Active now',
@@ -138,7 +165,7 @@ const DEFAULT_SETTINGS = {
   pages: [
     { id: 'rules', title: 'Rules', show: true, body: '**How points work**\nEvery game gives points to your team. Admins add points for the physical games.\n\n**Be kind**\nPlay fair, cheer loud, have fun.' },
   ],
-  poll: { home: 8, room: 2, hunt: 4, admin: 5 },
+  poll: { home: 8, room: 2, hunt: 4, admin: 5, games: 3, alerts: 8 },
   signin: { pinLength: 4, allowNew: true, maxTries: 5, lockMinutes: 5 },
   scoreboard: { feedCount: 8, showIndividuals: true, individualCount: 10, showSnapshotWhenFrozen: true },
   reveal: { defaultSeconds: 10, stepSeconds: 2.5, showMvp: true },
@@ -147,7 +174,12 @@ const DEFAULT_SETTINGS = {
     defaults: { lives: 3, bad_eggs: 0, bad_ratio: 8, cooldown: 0, show_attacker: true, show_bad_count: true, chat: true,
                 ghost_chat: false, late_join: false, win_points: 50, kill_points: 0, backfire_points: 0, reveal_roles_at_end: true, bad_lives: 0 },
   },
-  hunt: { enabled: true, navigatorName: 'Navigator', hintCost: 10, wrongScanPenalty: 10, decoyPenalty: 10, wrongAnswerLockSeconds: 30, showRace: true, cameraScan: true },
+  hunt: { enabled: true, navigatorName: 'Navigator', hintCost: 10, wrongScanPenalty: 10, decoyPenalty: 10, wrongAnswerLockSeconds: 30, showRace: true, cameraScan: true,
+          typoTolerance: 1, complaints: true },
+  // "Other online games" in the menu
+  charades: { enabled: true, showTimer: false, timerSeconds: 60, autoPoints: false, gotItPoints: 10 },
+  karaoke: { enabled: true, ratingPoints: false, pointsPerRatingPoint: 1, defaultScrollSpeed: 30 },
+  alerts: { sound: true },
   teamPage: { onlineSeconds: 90 },
   admins: { max: 5 },
   adminUi: { quickPoints: [5, 10, 20, 50] },
@@ -358,6 +390,7 @@ const App = {
     window.addEventListener('hashchange', () => this.route());
     $('#splash').hidden = true;
     this.route();
+    AdminAlerts.start();
   },
 
   /** Hash routes: #/home  #/scores  #/schedule  #/lms  #/lms/CODE  #/hunt  #/page/ID  #/admin… */
@@ -490,6 +523,9 @@ const App = {
     $('#drawer-list').innerHTML = [
       ...tabs.map(([id, label]) => `<a href="#/${id}" data-act="nav.close">${esc(label)}</a>`),
       ...(has('schedule') && !tabs.some((t) => t[0] === 'schedule') ? [`<a href="#/schedule" data-act="nav.close">${esc(T('navSchedule'))}</a>`] : []),
+      ...(s.charades.enabled || s.karaoke.enabled ? [`<p class="drawer-sub">${esc(T('menuOtherGames'))}</p>`] : []),
+      ...(s.charades.enabled ? [`<a href="#/charades" data-act="nav.close" class="sub">${esc(T('charadesTitle'))}</a>`] : []),
+      ...(s.karaoke.enabled ? [`<a href="#/karaoke" data-act="nav.close" class="sub">${esc(T('karaokeTitle'))}</a>`] : []),
       ...s.pages.filter((p) => p.show !== false).map((p) => `<a href="#/page/${esc(p.id)}" data-act="nav.close">${esc(p.title)}</a>`),
       `<a href="#/admin" data-act="nav.close">${esc(T('adminLink'))}</a>`,
       `<button class="link-btn" data-act="signout">${esc(T('signOut'))}${this.me ? ' (' + esc(this.me.name) + ')' : ''}</button>`,
@@ -711,6 +747,51 @@ const Confetti = {
   stop() { cancelAnimationFrame(this.raf); const cv = $('#confetti'); if (cv) cv.hidden = true; },
 };
 
+// ═════════════════════════════════════════════════════════════════
+// ADMIN ALERTS — admins signed in on this browser get urgent items (hunt
+// complaints) on ANY screen, player or admin, and can act on them right there.
+// ═════════════════════════════════════════════════════════════════
+const AdminAlerts = {
+  seen: new Set(LS.get('hh:alertSeen', [])), list: [], open: false,
+  start() {
+    Poll.every('alerts', () => Settings.get().poll.alerts, () => this.check());
+    DB.auth.onChange(() => this.check());
+  },
+  async check() {
+    if (!DB.ready || !(await DB.auth.session())) { this.list = []; return this.draw(); }
+    const r = await DB.admin.alerts();
+    if (!r || !r.admin) { this.list = []; return this.draw(); }
+    this.list = r.appeals || [];
+    const fresh = this.list.filter((a) => !this.seen.has(a.id));
+    if (fresh.length) {
+      fresh.forEach((a) => this.seen.add(a.id));
+      LS.set('hh:alertSeen', [...this.seen].slice(-200));
+      this.open = true; this.ping();
+    }
+    this.draw();
+  },
+  ping() {
+    if (navigator.vibrate) navigator.vibrate([120, 80, 120]);
+    if (!Settings.get().alerts.sound) return;
+    try {
+      const ctx = this.ctx || (this.ctx = new (window.AudioContext || window.webkitAudioContext)());
+      [0, 0.18].forEach((t, i) => { const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = i ? 1046 : 784; o.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.2, ctx.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.16); o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.17); });
+    } catch (_) {}
+  },
+  draw() {
+    const el = $('#admin-alerts'); if (!el) return;
+    const n = this.list.length;
+    el.hidden = !n; document.body.classList.toggle('has-alerts', !!n);
+    if (!n) { el.innerHTML = ''; return; }
+    el.innerHTML = `<button class="alert-head" data-act="alerts.toggle">${ICON('bell')}<strong>${n} hunt complaint${n === 1 ? '' : 's'} waiting</strong><span class="grow"></span><span>${this.open ? 'Hide' : 'Show'}</span></button>
+      ${this.open ? `<ul class="alert-list">${this.list.map((a) => `<li><div><span class="dot" style="background:${esc(a.color)}"></span> <strong>${esc(a.team)}</strong> · step ${esc(a.step ?? '?')} · ${esc(a.player)}
+          <br><small>Q: ${esc(a.question || '')}</small><br>Typed <strong>“${esc(a.answer)}”</strong> · accepted: <em>${esc(a.accepted || '(anything)')}</em></div>
+          <div class="btn-row"><button class="btn small btn-gold" data-act="alerts.decide" data-id="${a.id}" data-ok="1">Accept</button><button class="btn small btn-ghost-light" data-act="alerts.decide" data-id="${a.id}" data-ok="0">Reject</button></div></li>`).join('')}</ul>` : ''}`;
+  },
+};
+Object.assign(window, { AdminAlerts });
+
 // ════════════════════════════════════════════════════════════════════════════
 // EVENTS — buttons use data-act, forms use data-submit, inputs data-change
 // ════════════════════════════════════════════════════════════════════════════
@@ -720,6 +801,12 @@ const ACTIONS = {
   'nav.close': () => document.body.classList.remove('drawer-open'),
   'signout': () => { document.body.classList.remove('drawer-open'); App.signOut(); },
   'reveal.close': () => Reveal.close(),
+  'alerts.toggle': () => { AdminAlerts.open = !AdminAlerts.open; AdminAlerts.draw(); },
+  'alerts.decide': (el) => guard(el, async () => {
+    const msg = await DB.admin.appeal(Number(el.dataset.id), el.dataset.ok === '1');
+    toast(msg, 'good'); await AdminAlerts.check();
+    if (typeof AdminApp !== 'undefined' && AdminApp.section === 'hunt' && !$('#admin').hidden) AdminApp.redraw();
+  }),
 };
 const SUBMITS = { join: (form, btn) => guard(btn, () => App.join(form)) };
 const CHANGES = {};

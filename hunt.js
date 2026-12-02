@@ -37,7 +37,7 @@ const Hunt = {
   },
   async scan(code) {
     const res = await DB.hunt.scan(App.token, code);
-    toast(res.message, res.ok ? 'good' : 'error', 5000);
+    toast(res.message, res.ok ? 'good' : res.taken ? 'info' : 'error', 5000);
     if (navigator.vibrate) navigator.vibrate(res.ok ? 60 : [80, 60, 80]);
     await this.load();
   },
@@ -122,6 +122,7 @@ const Hunt = {
         <p class="parch-label">${esc(T('huntClue', { n: d.step + 1, total: d.total }))}</p>
         <div class="clue rich">${rich(c.text || '…')}</div>
         ${this.hintBlock(c, c.hint, c.has_hint)}
+        ${c.free_codes != null ? `<p class="muted small codes-left">${esc(T('huntCodesLeft', { n: c.free_codes }))}</p>` : ''}
       </section>
       <section class="card">${actions}</section>`;
   },
@@ -137,8 +138,16 @@ const Hunt = {
     return `<section class="parchment found">
         <p class="parch-label">${esc(T('huntFound', { n: d.step + 1 }))}</p>
         <div class="clue rich">${rich(c.question || 'Type the password to unlock your next clue.')}</div>
-        ${lockLine}${form}
+        ${lockLine}${form}${this.complaint(d)}
       </section>`;
+  },
+  complaint(d) {
+    if (!d.last_wrong) return '';
+    const said = `<p class="muted small">${esc(T('huntLastWrong'))} <strong>“${esc(d.last_wrong)}”</strong></p>`;
+    if (d.appeal === 'pending') return `${said}<p class="appeal-line">${ICON('clock')} ${esc(T('huntComplainPending'))}</p>`;
+    if (d.appeal === 'rejected') return `${said}<p class="appeal-line no">${esc(T('huntComplainRejected'))}</p>`;
+    if (!this.canAct() || !Settings.get().hunt.complaints) return said;
+    return `${said}<button class="btn btn-ghost small" data-act="hunt.complain">${esc(T('huntComplain'))}</button>`;
   },
   finalCard(d) {
     const f = d.final || {};
@@ -210,6 +219,10 @@ Object.assign(ACTIONS, {
       : `Become your team's ${nav}? Only this phone will be able to scan codes, type passwords and use hints for the whole hunt.`, moving ? 'Use this phone' : `Yes, I'm the ${nav}`);
     if (!ok) return;
     guard(el, async () => { const r = await DB.hunt.claim(App.token); toast(r.message, 'good', 5000); await Hunt.load(); });
+  },
+  'hunt.complain': async (el) => {
+    if (!(await confirmBox(T('huntComplainConfirm'), T('huntComplain')))) return;
+    guard(el, async () => { const r = await DB.hunt.complain(App.token); toast(r.message, 'good', 5000); await Hunt.load(); });
   },
   'hunt.hint': async (el) => {
     if (!(await confirmBox(T('huntHintConfirm', { n: Hunt.data.hint_cost }), 'Use a hint'))) return;
