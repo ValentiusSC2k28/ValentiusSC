@@ -529,3 +529,32 @@ body.printing .print-area { display: block; background: #fff; color: #000; min-h
 .pts.neg { color: var(--coral); }
 .drawer-list .drawer-profile { display: flex; align-items: center; gap: 8px; }
 .drawer-list .drawer-profile small { opacity: .6; font-weight: 500; margin-left: auto; }
+
+/* ─── v6: physical games page ─────────────────────────────────────────── */
+.games-hero { color: #fff; text-align: center; margin: 6px 0 16px; }
+.games-hero .h1 { margin: 2px 0 4px; }
+.pg-section { color: #fff; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; font-size: .8rem; margin: 18px 4px 8px; opacity: .9; }
+.pgame { background: #fff; color: var(--ink); border-radius: 22px; padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow); border: 3px solid transparent; }
+.pgame.live { border-color: var(--coral); box-shadow: 0 0 0 4px rgba(232,54,79,.18), var(--shadow); }
+.pgame.done { opacity: .95; }
+.pg-top { display: flex; gap: 14px; align-items: flex-start; }
+.pg-emoji { font-size: 2.6rem; line-height: 1; width: 64px; height: 64px; flex: none; display: grid; place-items: center; background: color-mix(in srgb, var(--team, #FFC414) 18%, #fff); border-radius: 18px; }
+.pg-tags { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; min-height: 22px; }
+.pgame .h2 { margin: 4px 0 2px; }
+.pg-hook { margin: 0; font-style: italic; color: var(--team-mid, #555); }
+.pg-facts { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 4px; }
+.pg-facts span { background: #f6f3ec; border-radius: 999px; padding: 5px 11px; font-size: .85rem; font-weight: 600; }
+.tag-next { background: var(--gold); color: var(--outline); }
+.tag.pulse { animation: pulse 1.2s infinite; }
+.podium { display: grid; grid-template-columns: repeat(auto-fit, minmax(92px, 1fr)); gap: 8px; margin: 12px 0 4px; }
+.pod { background: var(--c); color: var(--ink); border-radius: 14px; padding: 10px 8px; text-align: center; display: flex; flex-direction: column; gap: 2px; }
+.pod .medal { font-size: 1.6rem; }
+.pod.pod-1 { transform: translateY(-3px); box-shadow: 0 6px 16px rgba(0,0,0,.18); }
+.hidden-res { background: #1c1530; color: #fff; border-radius: 12px; padding: 10px 12px; margin: 12px 0 4px; font-weight: 600; }
+.pg-rules { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.pg-rules summary { cursor: pointer; font-weight: 700; color: var(--team-mid, var(--sky)); }
+/* admin */
+.game-admin summary { gap: 8px; }
+.g-emoji { font-size: 1.3rem; }
+.result-form { background: #fff8dd; border-radius: 12px; margin: 0 12px 12px; padding: 12px; }
+.res-row { display: grid; grid-template-columns: 90px 1fr 80px 36px; gap: 6px; margin-bottom: 6px; align-items: center; }

@@ -176,9 +176,7 @@ const ADMIN = {
           <strong>${esc(t.name)}</strong>
           <div class="btn-row">${quick.map((n) => `<button class="btn small" data-act="adm.quick" data-team="${t.id}" data-n="${n}">+${n}</button>`).join('')}<button class="btn small btn-ghost" data-act="adm.quick" data-team="${t.id}" data-n="-${quick[0]}">−${quick[0]}</button></div></div>`).join('')}</div>
           <p class="muted small">Quick buttons add points with the reason "Quick points". Change the amounts in Settings.</p>`)}
-        ${box('Enter a game result', games.length ? `<form data-submit="adm.result" id="result-form">
-          <div class="field"><label class="field-label" for="res-game">Game</label><select class="input" id="res-game" name="game" data-change="adm.resultGame">${games.filter((g) => g.active).map((g) => `<option value="${g.id}">${esc(g.name)}</option>`).join('')}</select></div>
-          <div id="res-places"></div><button class="btn btn-primary">Save result</button></form>` : '<p class="muted">Add your physical games in the Games section first.</p>')}
+        ${box('Physical game results', `<p>Enter 1st, 2nd, 3rd… for each physical game in <strong>Physical games</strong>. Results show on the players' Games page and add to the scoreboard.</p><a class="btn btn-primary" href="#/admin/games">Go to Physical games</a>`)}
         ${box('Custom or individual points', `<form data-submit="adm.custom" class="grid2">
           <div class="field"><label class="field-label">Team</label>${teamSelect('team')}</div>
           <div class="field"><label class="field-label" for="c-player">Player (optional, for MVP)</label><input class="input" id="c-player" name="player" list="dl-players" placeholder="Type a name"/><datalist id="dl-players">${players.map((p) => `<option value="${esc(p.name)}"></option>`).join('')}</datalist></div>
@@ -195,7 +193,6 @@ const ADMIN = {
           ${points.map((p) => { const t = App.team(p.team_id); return `<tr class="${p.undo_of ? 'muted' : ''}"><td>${esc(fmtTime(p.created_at))}</td><td>${esc(t ? t.name : p.team_id)}</td><td>${esc(pname[p.player_id] || '')}</td><td><strong>${p.amount > 0 ? '+' : ''}${p.amount}</strong></td><td>${esc([p.game, p.reason].filter(Boolean).join(' · '))}</td><td><small>${esc(p.created_by || p.source)}</small></td>
             <td>${p.undo_of ? '<small>undo</small>' : `<button class="btn small btn-ghost" data-act="adm.undo" data-id="${p.id}">Undo</button>`}</td></tr>`; }).join('')}</tbody></table></div>`)}`;
     },
-    mounted() { CHANGES['adm.resultGame']($('#res-game')); },
   },
 
   // ─── ACTIVITY CENTRE ─────────────────────────────────────────────────────
@@ -221,21 +218,59 @@ const ADMIN = {
     },
   },
 
-  // ─── GAMES ───────────────────────────────────────────────────────────────
+  // ─── PHYSICAL GAMES ──────────────────────────────────────────────────────
   games: {
-    label: 'Games',
-    intro: 'Your physical games and the points each place earns. Used by "Enter a game result" in Scores.',
+    label: 'Physical games',
+    intro: 'Everything players see on the Games page (menu ☰ → Games line-up), the points each place earns, and the results. Link a game to a schedule item and its Live / Done status follows the schedule.',
     async render() {
-      const games = await DB.table('hh_games').list('sort');
-      return box('Games', `${games.map((g, i) => `<form class="row-form" data-submit="adm.gameSave" data-id="${g.id}"><div class="grid3">
-          <div class="field"><label class="field-label">Name</label><input class="input" name="name" value="${esc(g.name)}"/></div>
-          <div class="field"><label class="field-label">Points for 1st, 2nd, 3rd…</label><input class="input" name="points" value="${esc((g.points || []).join(', '))}"/></div>
-          <div class="field"><label class="field-label">Notes</label><input class="input" name="description" value="${esc(g.description)}"/></div></div>
-          <div class="btn-row"><label class="switch"><input type="checkbox" name="active" ${g.active ? 'checked' : ''}/> In use</label><span class="grow"></span>
-          <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_games" data-id="${g.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
-          <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_games" data-id="${g.id}" data-dir="1" ${i === games.length - 1 ? 'disabled' : ''}>↓</button>
-          <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_games" data-id="${g.id}">Delete</button><button class="btn small btn-primary">Save</button></div></form>`).join('')}
-        <button class="btn btn-gold" data-act="adm.gameAdd">+ Add a game</button>`);
+      const [games, acts, points] = await Promise.all([DB.table('hh_games').list('sort'), DB.table('hh_activities').list('sort'),
+        DB.table('hh_points').list('id', true, (q) => q.not('game_id', 'is', null))]);
+      games.sort((a, b) => a.sort - b.sort || a.id - b.id);
+      AdminApp.cache.pgames = games;
+      const undone = new Set(points.filter((p) => p.undo_of).map((p) => p.undo_of));
+      const ord = (n) => ordinal(Number(n));
+      const card = (g, i) => {
+        const res = points.filter((p) => p.game_id === g.id && p.place && !undone.has(p.id)).sort((a, b) => a.place - b.place);
+        const pts = (g.points || []);
+        const rows = res.length ? res.map((r) => ({ place: r.place, team: r.team_id, points: r.amount })) : pts.map((p, k) => ({ place: k + 1, team: null, points: p }));
+        const act = acts.find((a) => a.id === g.activity_id);
+        return `<details class="step-box game-admin" ${AdminApp.cache.openGame === g.id ? 'open' : ''}>
+          <summary><span class="g-emoji">${esc(g.emoji || '🎯')}</span><strong>${esc(g.name)}</strong>${g.active && g.visible ? '' : ' <span class="tag">hidden</span>'}
+            ${act ? ` <span class="tag tag-${esc(act.status)}">${esc(act.status)}</span>` : ''}<span class="grow"></span>
+            <small class="muted">${res.length ? 'Result: ' + res.map((r) => `${ord(r.place)} ${esc((App.team(r.team_id) || {}).name || '?')}`).join(', ') : 'No result yet'}</small></summary>
+          <form class="row-form" data-submit="adm.gameSave" data-id="${g.id}">
+            <div class="grid3"><div class="field"><label class="field-label">Emoji</label><input class="input short" name="emoji" maxlength="4" value="${esc(g.emoji)}" placeholder="🪢"/></div>
+              <div class="field"><label class="field-label">Name</label><input class="input" name="name" value="${esc(g.name)}"/></div>
+              <div class="field"><label class="field-label">Points for 1st, 2nd, 3rd… (comma separated)</label><input class="input" name="points" value="${esc(pts.join(', '))}"/></div></div>
+            <div class="field"><label class="field-label">One-line hook (makes people excited)</label><input class="input" name="tagline" maxlength="80" value="${esc(g.tagline)}" placeholder="One rope. Pure pride."/></div>
+            <div class="grid3"><div class="field"><label class="field-label">Players per team</label><input class="input" name="team_size" value="${esc(g.team_size)}" placeholder="e.g. 6 a side"/></div>
+              <div class="field"><label class="field-label">Where</label><input class="input" name="place" value="${esc(g.place)}" placeholder="e.g. Big tree by the gate"/></div>
+              <div class="field"><label class="field-label">Schedule item (gives the time and Live/Done)</label><select class="input" name="activity_id"><option value="">— not linked —</option>${acts.map((a) => `<option value="${a.id}" ${a.id === g.activity_id ? 'selected' : ''}>${esc(a.title)}${a.time_label ? ' · ' + esc(a.time_label) : ''}</option>`).join('')}</select></div></div>
+            <div class="field"><label class="field-label">How to play (rules). Use **bold** and lines starting with "- " for bullets.</label><textarea class="input" name="description" rows="4">${esc(g.description)}</textarea></div>
+            <div class="btn-row"><label class="switch"><input type="checkbox" name="visible" ${g.visible ? 'checked' : ''}/> Show on the Games page</label>
+              <label class="switch"><input type="checkbox" name="show_result" ${g.show_result ? 'checked' : ''}/> Show its result to players</label>
+              <label class="switch"><input type="checkbox" name="active" ${g.active ? 'checked' : ''}/> In use</label></div>
+            <div class="btn-row">${act ? '' : `<button type="button" class="btn small" data-act="adm.gameSched" data-id="${g.id}">Add to schedule</button>`}
+              <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_games" data-id="${g.id}" data-dir="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+              <button type="button" class="btn small btn-ghost" data-act="adm.move" data-table="hh_games" data-id="${g.id}" data-dir="1" ${i === games.length - 1 ? 'disabled' : ''}>↓</button>
+              <button type="button" class="btn small btn-ghost" data-act="adm.del" data-table="hh_games" data-id="${g.id}" data-confirm="Delete ${esc(g.name)}? Points already given stay on the scoreboard.">Delete</button><span class="grow"></span>
+              <button class="btn small btn-primary">Save game</button></div></form>
+          <form class="row-form result-form" data-submit="adm.gameResult" data-id="${g.id}" data-pts="${esc(JSON.stringify(pts))}">
+            <p class="field-label">${res.length ? 'Result (saved). Change it and save again to replace it.' : 'Enter the result'}</p>
+            <div class="res-rows">${rows.map((r) => this.resRow(r, pts.length)).join('')}</div>
+            <div class="btn-row"><button type="button" class="btn small btn-ghost" data-act="adm.resAdd" data-n="${Math.max(pts.length, 1)}">+ Add a team (e.g. a tie)</button><span class="grow"></span>
+              ${res.length ? `<button type="button" class="btn small btn-ghost" data-act="adm.resClear" data-id="${g.id}">Clear result</button>` : ''}
+              <button class="btn small btn-gold">${res.length ? 'Update result' : 'Save result'}</button></div>
+            <p class="muted small">Points fill in from the place; change them if needed. Two teams can share a place.</p></form>
+        </details>`;
+      };
+      return `${box('Games page', `<div class="set-grid">${F('Games page in the menu', 'gamesPage.enabled', 'bool')}${F('Show results (podiums) to players', 'gamesPage.showResults', 'bool', 'Switch off to keep every result secret for suspense. Each game also has its own switch.')}</div>${saveBtn()}`)}
+        ${box(`Games (${games.length})`, `${games.map(card).join('') || '<p class="muted">No games yet.</p>'}<div class="btn-row"><button class="btn btn-gold" data-act="adm.gameAdd">+ Add a game</button><a class="btn btn-ghost" href="#/games" target="_blank">See the players' Games page</a></div>`)}`;
+    },
+    resRow(r, n) {
+      const places = Math.max(n, r.place || 1, 1);
+      return `<div class="res-row"><select class="input small" name="place" data-change="adm.resPlace">${Array.from({ length: places + 2 }, (_, k) => k + 1).map((k) => `<option value="${k}" ${k === r.place ? 'selected' : ''}>${ordinal(k)}</option>`).join('')}</select>
+        ${teamSelect('team', r.team, true)}<input class="input short" name="points" type="number" value="${esc(r.points ?? '')}" aria-label="Points"/><button type="button" class="icon-btn" data-act="adm.resDel" aria-label="Remove">✕</button></div>`;
     },
   },
 
@@ -572,7 +607,22 @@ Object.assign(ACTIONS, {
   // Activity, games, generic
   'adm.actAdd': (el) => guard(el, async () => { await DB.table('hh_activities').insert({ title: 'New item', sort: Date.now() % 1e6, visible: false }); adminDone('Added (hidden until you tick Visible).'); }),
   'adm.annToggle': (el) => guard(el, async () => { await DB.table('hh_announcements').update({ id: Number(el.dataset.id) }, { visible: el.dataset.v === '1' }); adminDone(); }),
-  'adm.gameAdd': (el) => guard(el, async () => { await DB.table('hh_games').insert({ name: 'New game', sort: Date.now() % 1e6 }); adminDone('Game added.'); }),
+  'adm.gameAdd': (el) => guard(el, async () => { const g = await DB.table('hh_games').insert({ name: 'New game', emoji: '🎯', sort: Date.now() % 1e6 }); AdminApp.cache.openGame = g && g.id; adminDone('Game added. Fill it in below.'); }),
+  'adm.gameSched': (el) => guard(el, async () => {
+    const g = AdminApp.cache.pgames.find((x) => x.id === Number(el.dataset.id)); if (!g) return;
+    const acts = await DB.table('hh_activities').list('sort');
+    const a = await DB.table('hh_activities').insert({ title: `${g.emoji ? g.emoji + ' ' : ''}${g.name}`, details: g.tagline || '', status: 'upcoming', visible: true,
+      sort: (acts.length ? Math.max(...acts.map((x) => x.sort)) : 0) + 1 });
+    await DB.table('hh_games').update({ id: g.id }, { activity_id: a.id });
+    AdminApp.cache.openGame = g.id; adminDone('Added to the schedule (at the end). Set its time and order in Activity centre.');
+  }),
+  'adm.resAdd': (el) => { const box = el.closest('form').querySelector('.res-rows'); box.insertAdjacentHTML('beforeend', ADMIN.games.resRow({ place: 1, team: null, points: '' }, Number(el.dataset.n))); },
+  'adm.resDel': (el) => el.closest('.res-row').remove(),
+  'adm.resClear': async (el) => {
+    if (!(await confirmBox('Clear this result? Its points come off the scoreboard.', 'Clear result'))) return;
+    AdminApp.cache.openGame = Number(el.dataset.id);
+    guard(el, async () => adminDone(await DB.admin.gameResult(Number(el.dataset.id), [])));
+  },
   'adm.del': async (el) => {
     if (!(await confirmBox(el.dataset.confirm || 'Delete this for good?', 'Delete'))) return;
     const id = el.dataset.table === 'hh_players' ? el.dataset.id : Number(el.dataset.id);
@@ -746,9 +796,19 @@ Object.assign(SUBMITS, {
   'adm.actSave': (form, btn) => guard(btn, async () => { await DB.table('hh_activities').update({ id: Number(form.dataset.id) }, formRow(form, ['title', 'time_label', 'status', 'details', 'visible'])); toast('Saved.', 'good'); }),
   'adm.annPost': (form, btn) => guard(btn, async () => { const b = form.body.value.trim(); if (!b) return; await DB.table('hh_announcements').insert({ body: b }); adminDone('Posted.'); }),
   'adm.gameSave': (form, btn) => guard(btn, async () => {
-    const row = formRow(form, ['name', 'description', 'active']);
-    row.points = form.points.value.split(',').map((x) => Number(x.trim())).filter((x) => !Number.isNaN(x));
-    await DB.table('hh_games').update({ id: Number(form.dataset.id) }, row); toast('Saved.', 'good');
+    AdminApp.cache.openGame = Number(form.dataset.id);
+    const row = formRow(form, ['name', 'emoji', 'tagline', 'team_size', 'place', 'description', 'visible', 'show_result', 'active']);
+    row.points = form.points.value.split(',').map((x) => Number(x.trim())).filter((x) => x && !Number.isNaN(x));
+    row.activity_id = form.activity_id.value ? Number(form.activity_id.value) : null;
+    await DB.table('hh_games').update({ id: Number(form.dataset.id) }, row); adminDone('Game saved.');
+  }),
+  'adm.gameResult': (form, btn) => guard(btn, async () => {
+    AdminApp.cache.openGame = Number(form.dataset.id);
+    const rows = $$('.res-row', form).map((r) => ({ place: Number(r.querySelector('[name=place]').value), team: Number(r.querySelector('[name=team]').value), points: Number(r.querySelector('[name=points]').value) || 0 }))
+      .filter((r) => r.team);
+    if (!rows.length) return toast('Pick at least one team.', 'error');
+    const teams = rows.map((r) => r.team); if (new Set(teams).size !== teams.length) return toast('A team is listed twice.', 'error');
+    adminDone(await DB.admin.gameResult(Number(form.dataset.id), rows));
   }),
   'adm.teamSave': (form, btn) => guard(btn, async () => { await DB.table('hh_teams').update({ id: Number(form.dataset.id) }, formRow(form, ['name', 'color', 'motto', 'sort', 'active'])); await refreshTeams(); adminDone('Team saved.'); }),
   'adm.roomCreate': (form, btn) => guard(btn, async () => {
@@ -773,6 +833,7 @@ Object.assign(CHANGES, {
     $('#res-places').innerHTML = pts.map((p, i) => `<div class="place-row grid2" data-place="${i + 1}"><div class="field"><label class="field-label">${ordinal(i + 1)} place</label>${teamSelect('t' + i, null, true)}</div>
       <div class="field"><label class="field-label">Points</label><input class="input" type="number" value="${p}"/></div></div>`).join('') || '<p class="muted">This game has no points set. Add them in Games.</p>';
   },
+  'adm.resPlace': (el) => { const pts = JSON.parse(el.closest('form').dataset.pts || '[]'); const v = pts[Number(el.value) - 1]; el.closest('.res-row').querySelector('[name=points]').value = v ?? 0; },
   'adm.navSet': (el) => guard(null, async () => {
     const team = Number(el.dataset.team);
     if (el.value) await DB.admin.huntTeam(team, 'set_nav', el.value); else await DB.admin.huntTeam(team, 'clear_nav');

@@ -66,6 +66,14 @@ Do this straight away, before sharing the link:
 - **Complaints:** after a wrong password the Navigator can send it to the admins. Every signed-in admin gets an alert bar with a sound on *any* screen (the player app or the dashboard) showing the team, the question, what they typed and the accepted answers, with **Accept** (the team moves on at once) and **Reject** (the team is told). The 30-second lock still runs; the team may keep trying meanwhile. If the team has already moved on, Accept changes nothing.
 - After the last password the team sees "Finished! Go find your person" and their final riddle. The hunt never awards points by itself: enter the winners in **Scores**.
 
+## Physical games (menu ☰ → Games line-up)
+
+- **Admin → Physical games:** each game has an emoji, a one-line hook, players per team, where it happens, the rules (`**bold**` and `- ` bullets work), and the points for 1st, 2nd, 3rd and so on.
+- **Link a game to a schedule item** (or tap **Add to schedule**). The game card then shows that item's time, and its **Live now / Up next / Done** badge follows the schedule. Schedule items linked to a game get a "See the game" button.
+- **Results:** on each game card, pick the team for each place. Points fill in from the place and can be changed. **+ Add a team** allows ties (two teams on the same place). **Update result** replaces the previous result, so nothing is counted twice; **Clear result** removes it. Results go straight to the scoreboard.
+- **Players' Games line-up:** live game pinned at the top, then the rest in schedule order, each with what's up for grabs, "How to play", and a 🥇🥈🥉 podium once a result is saved.
+- **Suspense:** "Show results (podiums) to players" hides every podium at once; each game also has its own switch. Players then see "Result is in, but it is a secret for now…".
+
 ## Last Man Standing (version 4)
 
 - **Tokens:** every attack costs 1 token and takes 1 life. Starting tokens are half the players (at least 4, at most 10) unless the room creator sets a number. Everyone gets +1 token each round.

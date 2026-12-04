@@ -103,6 +103,9 @@ const DB = (() => {
     complain: (t) => rpc('hh_hunt_complain', { p_token: t }),
   };
 
+  // ═══ PHYSICAL GAMES PAGE ═══
+  const physical = { list: (t) => rpc('hh_physical_games', { p_token: t }) };
+
   // ═══ OTHER ONLINE GAMES ═══════════════════════════════════════════════════
   const games = {
     charades: (t) => rpc('hh_charades_view', { p_token: t }),
@@ -150,6 +153,7 @@ const DB = (() => {
     roomView: (code) => rpc('hh_admin_room_view', { p_code: code }),
     huntState: (status, delay, minutes) => rpc('hh_admin_hunt_state', { p_status: status, p_delay: delay, p_minutes: minutes }),
     huntTeam: (team, action, player) => rpc('hh_admin_hunt_team', { p_team: team, p_action: action, p_player: player || null }),
+    gameResult: (game, rows) => rpc('hh_admin_game_result', { p_game: game, p_rows: rows }),
     alerts: () => rpc('hh_admin_alerts').catch(() => ({ admin: false })),
     appeal: (id, accept) => rpc('hh_admin_appeal', { p_id: id, p_accept: !!accept }),
     charades: (action, value) => rpc('hh_admin_charades', { p_action: action, p_value: value == null ? null : String(value) }),
@@ -157,5 +161,5 @@ const DB = (() => {
     logout: (player, repick) => rpc('hh_admin_logout', { p_player: player || null, p_repick: !!repick }),
   };
 
-  return { get ready() { return !!client; }, rpc, table, player, pub, lms, hunt, games, auth, admin };
+  return { get ready() { return !!client; }, rpc, table, player, pub, lms, hunt, games, physical, auth, admin };
 })();

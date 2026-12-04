@@ -129,6 +129,18 @@ const DEFAULT_SETTINGS = {
     huntComplainPending: 'An admin is checking your answer…',
     huntComplainRejected: 'An admin checked it: that answer was not accepted.',
     menuOtherGames: 'Other online games',
+    menuGames: 'Games line-up',
+    gamesEyebrow: 'Hue & Harmony',
+    gamesTitle: 'The games',
+    gamesIntro: 'Every challenge of the day, what is at stake, and who took the glory.',
+    gamesOff: 'The games line-up is not available right now.',
+    gamesEmpty: 'The line-up is coming soon. Watch this space!',
+    gamesUpNext: 'Up next',
+    gamesHappening: 'Happening now',
+    gamesLineup: 'Line-up',
+    gamesHowTo: 'How to play',
+    gamesResultHidden: 'Result is in, but it is a secret for now…',
+    scheduleSeeGame: 'See the game',
     menuProfile: 'My profile',
     profileTitle: 'My profile',
     profileNameNote: 'Your name is also how you sign in. Need it changed? Ask an admin.',
@@ -185,6 +197,7 @@ const DEFAULT_SETTINGS = {
   // "Other online games" in the menu
   charades: { enabled: true, showTimer: false, timerSeconds: 60, autoPoints: false, gotItPoints: 10 },
   karaoke: { enabled: true, ratingPoints: false, pointsPerRatingPoint: 1, defaultScrollSpeed: 30 },
+  gamesPage: { enabled: true, showResults: true },
   alerts: { sound: true },
   teamPage: { onlineSeconds: 90 },
   admins: { max: 5 },
@@ -410,7 +423,7 @@ const App = {
 
   /** Hash routes: #/home  #/scores  #/schedule  #/lms  #/lms/CODE  #/hunt  #/page/ID  #/admin… */
   route() {
-    const parts = (location.hash.replace(/^#\/?/, '') || 'home').split('/');
+    const parts = (location.hash.replace(/^#\/?/, '').replace(/\?.*$/, '') || 'home').split('/');
     const name = parts[0];
     // Password-reset links from Supabase land here with tokens in the address
     if (/access_token|type=recovery|error_description/.test(location.hash)) { this.showShell(false); return AdminApp.open([]); }
@@ -539,6 +552,7 @@ const App = {
       `<a href="#/profile" data-act="nav.close" class="drawer-profile">${ICON('user')} ${esc(T('menuProfile'))}${this.me ? ` <small>${esc(this.me.name)}</small>` : ''}</a>`,
       ...tabs.map(([id, label]) => `<a href="#/${id}" data-act="nav.close">${esc(label)}</a>`),
       ...(has('schedule') && !tabs.some((t) => t[0] === 'schedule') ? [`<a href="#/schedule" data-act="nav.close">${esc(T('navSchedule'))}</a>`] : []),
+      ...(s.gamesPage.enabled ? [`<a href="#/games" data-act="nav.close">🏆 ${esc(T('menuGames'))}</a>`] : []),
       ...(s.charades.enabled || s.karaoke.enabled ? [`<p class="drawer-sub">${esc(T('menuOtherGames'))}</p>`] : []),
       ...(s.charades.enabled ? [`<a href="#/charades" data-act="nav.close" class="sub">${esc(T('charadesTitle'))}</a>`] : []),
       ...(s.karaoke.enabled ? [`<a href="#/karaoke" data-act="nav.close" class="sub">${esc(T('karaokeTitle'))}</a>`] : []),
@@ -650,14 +664,19 @@ const VIEWS = {
 
   schedule: {
     render() { return `<h1 class="h1 page-title">${esc(T('scheduleTitle'))}</h1><div id="sch"></div>`; },
-    mounted() { if (App.data) this.update(App.data); },
+    gameFor: {},
+    mounted() {
+      if (App.data) this.update(App.data);
+      if (Settings.get().gamesPage.enabled) DB.physical.list(App.token).then((g) => { this.gameFor = Object.fromEntries(g.filter((x) => x.activity_id).map((x) => [x.activity_id, x.id])); if (App.data && $('#sch')) this.update(App.data); }).catch(() => {});
+    },
     update(d) {
       const acts = d.activities || [], anns = d.announcements || [];
       const label = { live: T('statusLive'), upcoming: T('statusUpcoming'), done: T('statusDone') };
       $('#sch').innerHTML = `${anns.length ? `<section class="card"><h2 class="h3">${esc(T('announcementsTitle'))}</h2>${anns.map((a) => `<p class="ann">${esc(a.body)} <small class="muted">${esc(timeAgo(a.at))}</small></p>`).join('')}</section>` : ''}
         ${acts.length ? `<ol class="timeline">${acts.map((a) => `<li class="tl-${esc(a.status)}"><div class="tl-dot"></div><div class="card">
           <div class="card-head"><span class="tag tag-${esc(a.status)}">${esc(label[a.status] || a.status)}</span>${a.time ? `<small class="muted">${esc(a.time)}</small>` : ''}</div>
-          <h2 class="h3">${esc(a.title)}</h2>${a.details ? `<div class="rich">${rich(a.details)}</div>` : ''}</div></li>`).join('')}</ol>` : `<p class="muted center">${esc(T('scheduleEmpty'))}</p>`}`;
+          <h2 class="h3">${esc(a.title)}</h2>${a.details ? `<div class="rich">${rich(a.details)}</div>` : ''}
+          ${this.gameFor[a.id] ? `<a class="btn small btn-ghost" href="#/games?g=${this.gameFor[a.id]}">🏆 ${esc(T('scheduleSeeGame'))}</a>` : ''}</div></li>`).join('')}</ol>` : `<p class="muted center">${esc(T('scheduleEmpty'))}</p>`}`;
     },
   },
 
@@ -721,6 +740,45 @@ const VIEWS = {
           <form class="row-form" data-submit="profile.pin"><div class="grid2"><div class="field"><label class="field-label" for="pf-old">Current PIN</label><input class="input pin" id="pf-old" name="old" inputmode="numeric" maxlength="8" autocomplete="off"/></div>
           <div class="field"><label class="field-label" for="pf-new">New PIN</label><input class="input pin" id="pf-new" name="pin" inputmode="numeric" maxlength="8" autocomplete="off"/></div></div>
           <div class="btn-row"><button class="btn btn-ghost">Change PIN</button></div></form></section>`;
+    },
+  },
+
+  games: {
+    render() {
+      if (!Settings.get().gamesPage.enabled) return `<p class="muted center">${esc(T('gamesOff'))}</p>`;
+      return `<header class="games-hero"><p class="eyebrow">${esc(T('gamesEyebrow'))}</p><h1 class="h1">${esc(T('gamesTitle'))}</h1><p>${esc(T('gamesIntro'))}</p></header><div id="pg"><div class="skeleton"></div></div>`;
+    },
+    mounted() { if (Settings.get().gamesPage.enabled) Poll.every('pgames', () => 12, () => this.load()); },
+    unmount() { Poll.stop('pgames'); },
+    open: new Set(),
+    async load() {
+      const box = $('#pg'); if (!box) return Poll.stop('pgames');
+      const games = await DB.physical.list(App.token);
+      if (!games.length) { box.innerHTML = `<p class="muted center">${esc(T('gamesEmpty'))}</p>`; return; }
+      const live = games.filter((g) => g.status === 'live'), rest = games.filter((g) => g.status !== 'live');
+      const nextId = (rest.find((g) => g.status === 'upcoming') || {}).id;
+      const medal = ['🥇', '🥈', '🥉'];
+      const card = (g) => {
+        const st = g.status === 'live' ? `<span class="tag tag-live pulse">${esc(T('statusLive'))}</span>` : g.status === 'done' ? `<span class="tag">${esc(T('statusDone'))}</span>`
+          : g.id === nextId ? `<span class="tag tag-next">${esc(T('gamesUpNext'))}</span>` : '';
+        const prize = (g.points || []).filter((p) => p > 0);
+        const res = g.result || [];
+        const podium = res.length ? `<div class="podium">${res.map((r) => { const t = App.team(r.team_id); return `<div class="pod pod-${r.place}" style="--c:${esc(t ? t.color : '#999')};--ink:${inkFor(t ? t.color : '#999')}">
+            <span class="medal">${medal[r.place - 1] || ordinal(r.place)}</span><strong>${esc(t ? t.name : '?')}</strong><small>+${r.points} ${esc(T('pointsUnit'))}</small></div>`; }).join('')}</div>`
+          : g.result_hidden ? `<p class="hidden-res">🔒 ${esc(T('gamesResultHidden'))}</p>` : '';
+        const isOpen = this.open.has(g.id) || g.status === 'live';
+        return `<article class="pgame ${esc(g.status)}" id="game-${g.id}">
+          <div class="pg-top"><span class="pg-emoji">${esc(g.emoji || '🎯')}</span><div class="grow"><div class="pg-tags">${st}${g.time ? `<small class="muted">${esc(g.time)}</small>` : ''}</div>
+            <h2 class="h2">${esc(g.name)}</h2>${g.tagline ? `<p class="pg-hook">${esc(g.tagline)}</p>` : ''}</div></div>
+          <div class="pg-facts">${g.team_size ? `<span>👥 ${esc(g.team_size)}</span>` : ''}${g.place ? `<span>📍 ${esc(g.place)}</span>` : ''}${prize.length ? `<span>🏆 ${prize.map((p, i) => `${ordinal(i + 1)} +${p}`).join(' · ')}</span>` : ''}</div>
+          ${podium}
+          ${g.rules ? `<details class="pg-rules" ${isOpen ? 'open' : ''} data-game="${g.id}"><summary>${esc(T('gamesHowTo'))}</summary><div class="rich">${rich(g.rules)}</div></details>` : ''}
+        </article>`;
+      };
+      box.innerHTML = (live.length ? `<p class="pg-section">🔥 ${esc(T('gamesHappening'))}</p>${live.map(card).join('')}` : '')
+        + (rest.length ? `<p class="pg-section">${esc(T('gamesLineup'))}</p>${rest.map(card).join('')}` : '');
+      $$('.pg-rules', box).forEach((d) => d.addEventListener('toggle', () => { const id = Number(d.dataset.game); if (d.open) this.open.add(id); else this.open.delete(id); }));
+      if (location.hash.includes('?g=')) { const el = $('#game-' + location.hash.split('?g=')[1]); if (el && !this.scrolled) { this.scrolled = true; el.scrollIntoView({ behavior: 'smooth', block: 'start' }); } }
     },
   },
 

@@ -99,6 +99,18 @@ create table if not exists hh_announcements (
   created_at timestamptz not null default now()
 );
 
+-- v6 physical games page: details for players, a link to the schedule, and results per place
+alter table hh_games add column if not exists emoji text not null default '';
+alter table hh_games add column if not exists tagline text not null default '';
+alter table hh_games add column if not exists team_size text not null default '';
+alter table hh_games add column if not exists place text not null default '';
+alter table hh_games add column if not exists activity_id int references hh_activities(id) on delete set null;
+alter table hh_games add column if not exists visible boolean not null default true;      -- shown on the Games page
+alter table hh_games add column if not exists show_result boolean not null default true;  -- podium shown on the Games page
+alter table hh_points add column if not exists game_id int references hh_games(id) on delete set null;
+alter table hh_points add column if not exists place int;
+
+
 create table if not exists hh_rooms (
   id serial primary key,
   code text not null unique,
@@ -1265,6 +1277,53 @@ begin
                  from (select * from hh_room_events where room_id = r.id order by id desc limit 40) e));
 end $$;
 
+
+-- ─── PHYSICAL GAMES PAGE ────────────────────────────────────────────────────
+-- Every visible game in the day's order, with its schedule status and (if shown) its podium
+create or replace function hh_physical_games(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; v_show boolean := hh_cfg_bool(array['gamesPage','showResults'], true);
+begin
+  me := hh_me(p_token);
+  return (select coalesce(jsonb_agg(jsonb_build_object('id', g.id, 'name', g.name, 'emoji', g.emoji, 'tagline', g.tagline,
+            'rules', g.description, 'team_size', g.team_size, 'place', g.place, 'points', g.points,
+            'time', a.time_label, 'status', case when a.id is null then 'upcoming' else a.status end, 'activity_id', a.id,
+            'result_hidden', not (v_show and g.show_result) and exists (select 1 from hh_points x where x.game_id = g.id),
+            'result', case when v_show and g.show_result then (
+                select coalesce(jsonb_agg(jsonb_build_object('place', r.place, 'team_id', r.team_id, 'points', r.pts) order by r.place, r.pts desc), '[]'::jsonb)
+                  from (select x.place, x.team_id, sum(x.amount)::int pts from hh_points x
+                         where x.game_id = g.id and x.place is not null
+                           and not exists (select 1 from hh_points u where u.undo_of = x.id)
+                         group by x.place, x.team_id) r) else '[]'::jsonb end)
+          order by coalesce(a.sort, 1000000), g.sort, g.id), '[]'::jsonb)
+          from hh_games g left join hh_activities a on a.id = g.activity_id and a.visible
+         where g.active and g.visible);
+end $$;
+
+-- Saves (or replaces) a game's result. p_rows: [{"team": 1, "place": 1, "points": 30}, ...]; two teams may share a place.
+create or replace function hh_admin_game_result(p_game int, p_rows jsonb) returns text
+language plpgsql security definer set search_path = public as $$
+declare g hh_games; x jsonb; v_by text := (select email from hh_admins where user_id = auth.uid()); n int := 0;
+begin
+  if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
+  select * into g from hh_games where id = p_game;
+  if not found then raise exception 'Game not found.'; end if;
+  -- Replace any earlier result for this game (undone rows and their undos go too)
+  delete from hh_points where undo_of in (select id from hh_points where game_id = p_game and place is not null);
+  delete from hh_points where game_id = p_game and place is not null;
+  for x in select * from jsonb_array_elements(coalesce(p_rows, '[]'::jsonb)) loop
+    if coalesce((x->>'team')::int, 0) > 0 and coalesce((x->>'place')::int, 0) > 0 then
+      insert into hh_points(team_id, amount, game, game_id, place, reason, source, created_by)
+      values ((x->>'team')::int, coalesce((x->>'points')::int, 0), g.name, g.id, (x->>'place')::int,
+              case (x->>'place')::int when 1 then '1st' when 2 then '2nd' when 3 then '3rd' else (x->>'place') || 'th' end || ' place',
+              'admin', coalesce(v_by, 'admin'));
+      n := n + 1;
+    end if;
+  end loop;
+  insert into hh_audit(actor, action, target) values (coalesce(v_by, 'admin'), case when n = 0 then 'cleared result' else 'saved result' end, g.name);
+  return case when n = 0 then 'Result cleared.' else g.name || ' result saved.' end;
+end $$;
+
 -- ─── PROFILE ────────────────────────────────────────────────────────────────
 create or replace function hh_profile(p_token text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
@@ -1984,8 +2043,8 @@ insert into hh_teams(name, color, motto, sort)
 select * from (values ('Red', '#E23B3B', '', 1), ('Green', '#1E9E4A', '', 2), ('Blue', '#2F7BEA', '', 3), ('Purple', '#8B46E0', '', 4), ('Pink', '#F4A6C8', '', 5)) v(name, color, motto, sort)
 where not exists (select 1 from hh_teams);
 
-insert into hh_games(name, description, points, sort)
-select * from (values ('Tug of war', '', '[40,30,20,10]'::jsonb, 1), ('Charades', '', '[30,20,10,5]'::jsonb, 2)) v(name, description, points, sort)
+insert into hh_games(name, description, points, sort, emoji, tagline)
+select * from (values ('Tug of war', '', '[40,30,20,10]'::jsonb, 1, '🪢', 'One rope. Pure pride.'), ('Relay race', '', '[30,20,10,5]'::jsonb, 2, '🏃', 'Pass the baton, not the blame.')) v(name, description, points, sort, emoji, tagline)
 where not exists (select 1 from hh_games);
 
 insert into hh_activities(title, details, time_label, status, sort)
