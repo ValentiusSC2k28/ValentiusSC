@@ -131,7 +131,7 @@ const DEFAULT_SETTINGS = {
     menuOtherGames: 'Other online games',
     menuProfile: 'My profile',
     profileTitle: 'My profile',
-    profileNameNote: 'This is also the name you sign in with. After changing it, sign in with the new name and the same PIN.',
+    profileNameNote: 'Your name is also how you sign in. Need it changed? Ask an admin.',
     charadesTitle: 'Charades',
     charadesTagline: 'Act it out. No words, no sounds!',
     charadesWaiting: 'Waiting for the next word…',
@@ -286,11 +286,20 @@ async function guard(btn, fn) {
     toast(e.message || String(e), 'error', 4500);
   } finally { if (btn) btn.disabled = false; }
 }
+// "8:26 pm" today, "Yesterday, 8:26 pm", or "Tue 2 Dec, 8:26 pm" for older times
+const dayTime = (iso) => {
+  const d = new Date(iso), now = new Date(Date.now() + (App.offset || 0));
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const days = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()) - new Date(d.getFullYear(), d.getMonth(), d.getDate())) / 86400000);
+  if (days <= 0) return time;
+  if (days === 1) return 'Yesterday, ' + time;
+  return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' }) + ', ' + time;
+};
 const timeAgo = (iso) => {
   const s = Math.max(0, (Date.now() + App.offset - Date.parse(iso)) / 1000);
   if (s < 60) return 'just now';
   if (s < 3600) return Math.floor(s / 60) + ' min ago';
-  return new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return dayTime(iso);
 };
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -695,7 +704,7 @@ const VIEWS = {
         ...(n.rooms || []).map((r) => `<li><a href="#/lms/${esc(r.code)}">Last Man Standing: ${esc(r.name)} (${r.status === 'live' ? 'playing' : 'lobby'})</a></li>`),
       ].filter(Boolean);
       box.innerHTML = `<section class="card prof-hero" style="--c:${esc(t ? t.color : '#888')};--ink:${inkFor(t ? t.color : '#888')}">
-          ${ICON('user', 'ic big')}<div><h2 class="h1">${esc(d.name)}</h2><p>${t ? `<a href="#/team/${t.id}" class="plain-link">Team ${esc(t.name)}</a>` : 'No team'} · joined ${esc(new Date(d.joined).toLocaleDateString([], { day: 'numeric', month: 'short' }))}</p></div></section>
+          ${ICON('user', 'ic big')}<div><h2 class="h1">${esc(d.name)}</h2><p>${t ? `<a href="#/team/${t.id}" class="plain-link">Team ${esc(t.name)}</a>` : 'No team'} · <small>${esc(T('profileNameNote'))}</small> · joined ${esc(new Date(d.joined).toLocaleDateString([], { day: 'numeric', month: 'short' }))}</p></div></section>
         <div class="stat-row">
           <div class="stat"><span>My points</span><strong>${d.points}</strong></div>
           <div class="stat"><span>MVP rank</span><strong>${d.rank ? ordinal(d.rank) : '–'}</strong></div>
@@ -708,9 +717,6 @@ const VIEWS = {
           ${k.songs ? `<li><span class="grow"><strong>Karaoke</strong><br><small class="muted">${k.songs} song(s)${k.avg ? ` · average rating ${k.avg}/10` : ''}</small></span></li>` : ''}
           ${(d.by_game || []).map((g) => `<li><span class="grow">${esc(g.game)}</span><span class="pts ${g.points < 0 ? 'neg' : ''}">${g.points > 0 ? '+' : ''}${g.points} ${esc(T('pointsUnit'))}</span></li>`).join('')}
         </ul>${!(d.by_game || []).length ? '<p class="muted small">Points you win in any game show up here.</p>' : ''}</section>
-        <section class="card"><h2 class="h3">Change my name</h2>
-          <form class="row-form" data-submit="profile.name"><label class="field-label" for="pf-name">Name</label><input class="input" id="pf-name" name="name" maxlength="30" value="${esc(d.name)}" autocomplete="name"/>
-          <small class="hint">${esc(T('profileNameNote'))}</small><div class="btn-row"><button class="btn btn-primary">Save name</button></div></form></section>
         <section class="card"><h2 class="h3">Change my PIN</h2>
           <form class="row-form" data-submit="profile.pin"><div class="grid2"><div class="field"><label class="field-label" for="pf-old">Current PIN</label><input class="input pin" id="pf-old" name="old" inputmode="numeric" maxlength="8" autocomplete="off"/></div>
           <div class="field"><label class="field-label" for="pf-new">New PIN</label><input class="input pin" id="pf-new" name="pin" inputmode="numeric" maxlength="8" autocomplete="off"/></div></div>
@@ -858,14 +864,6 @@ const ACTIONS = {
 };
 const SUBMITS = {
   join: (form, btn) => guard(btn, () => App.join(form)),
-  'profile.name': (form, btn) => guard(btn, async () => {
-    const v = form.name.value.trim(); if (v.length < 2) return toast('Type your name.', 'error');
-    if (App.me && v === App.me.name) return toast('That is already your name.', 'info');
-    if (!(await confirmBox(`Change your name to "${v}"? From now on you sign in with this name and the same PIN.`, 'Change name'))) return;
-    const r = await DB.player.updateProfile(App.token, v, '', '');
-    App.me = { ...App.me, ...r.player }; LS.set('hh:me', App.me); App.renderNav();
-    document.activeElement.blur(); toast(`Done! You are now ${r.player.name}.`, 'good', 4500); VIEWS.profile.load();
-  }),
   'profile.pin': (form, btn) => guard(btn, async () => {
     const n = Settings.get().signin.pinLength;
     if (!/^\d+$/.test(form.pin.value) || form.pin.value.length !== n) return toast(`Your new PIN should be ${n} digits.`, 'error');

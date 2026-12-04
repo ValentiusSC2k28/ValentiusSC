@@ -76,12 +76,12 @@ Do this straight away, before sharing the link:
 - **Bad eggs:** attacking one bounces back. The attacker sees exactly the same message as hitting a Redirect, so nobody can tell which it was. Bad eggs get tokens and can trade, but get no abilities and can't investigate.
 - **Hidden information:** other players' lives are never shown. The feed names whoever is on the receiving end ("Someone attacked Tobi", "Tobi is out!"), never who did it. Investigate shows only "Someone used Investigate."
 - **No hiding:** when 3 or fewer regular players are left, anyone who doesn't attack during a round loses a life. If that would knock everyone out, the player who attacked most recently survives. The room creator can switch this off.
-- **Nicknames:** the room creator switches them on or off (also from the lobby). Joins are announced with the nickname. Real names, roles and stats are shown on the end screen; admins can always see who is who.
+- **Nicknames:** the room creator switches them on or off (also from the lobby). Players may choose one before the start; the moderator can start any time, and anyone without a nickname plays under their sign-in name. The feed announces only the first nickname a player picks ("Captain X joined."), not later changes. Nicknames are never paired with real names on any player screen, the end-of-game table included (team colours are hidden too). Only admins can see who is who.
 - Every default is in **Admin → Last Man Standing**.
 
 ## My profile (menu ☰)
 
-Shows the player's name, team, points, MVP rank, games played and won, and what is live right now. Players can change their name (it's also their sign-in name) and their PIN without signing out.
+Shows the player's name, team, points, MVP rank, games played and won, and what is live right now. Players can change their PIN without signing out. Names can only be changed by admins (Admin → Players → Rename); the player then signs in with the new name and the same PIN.
 
 ## Other online games (menu ☰)
 

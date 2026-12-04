@@ -51,7 +51,7 @@ const box = (title, inner, extra = '') => `<section class="card admin-card" ${ex
 const saveBtn = (act = 'adm.saveSettings', label = 'Save changes') => `<div class="btn-row"><button class="btn btn-primary" data-act="${act}">${esc(label)}</button></div>`;
 const teamSelect = (name, selected, any = false) => `<select class="input" name="${name}">${any ? '<option value="">—</option>' : ''}${App.teams.map((t) => `<option value="${t.id}" ${t.id === selected ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`;
 const human = (k) => k.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase());
-const fmtTime = (iso) => (iso ? new Date(iso).toLocaleString([], { hour: 'numeric', minute: '2-digit', day: 'numeric', month: 'short' }) : '');
+const fmtTime = (iso) => (iso ? dayTime(iso) : '');
 
 // ════════════════════════════════════════════════════════════════════════════
 // THE ADMIN APP
@@ -269,6 +269,7 @@ const ADMIN = {
           <td><select class="input small" data-change="adm.playerTeam" data-id="${p.id}">${App.teams.map((t) => `<option value="${t.id}" ${t.id === p.team_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></td>
           <td>${pts[p.id] || 0}</td><td><small>${esc(fmtTime(p.last_seen))}</small></td>
           <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.award" data-id="${p.id}" data-team="${p.team_id}" data-name="${esc(p.name)}">Award</button>
+          <button class="btn small btn-ghost" data-act="adm.rename" data-id="${p.id}" data-name="${esc(p.name)}">Rename</button>
           <button class="btn small btn-ghost" data-act="adm.pin" data-id="${p.id}" data-name="${esc(p.name)}">Reset PIN</button>
           <button class="btn small btn-ghost" data-act="adm.logoutOne" data-id="${p.id}" data-name="${esc(p.name)}">Log out</button>
           <button class="btn small btn-ghost" data-act="adm.del" data-table="hh_players" data-id="${p.id}" data-confirm="Remove ${esc(p.name)}? Their points stay with their team.">Remove</button></td></tr>`).join('')}
@@ -598,6 +599,16 @@ Object.assign(ACTIONS, {
   'adm.pin': async (el) => {
     const pin = await promptBox(`New PIN for ${el.dataset.name} (${Settings.get().signin.pinLength} digits)`, { type: 'text' });
     if (pin) guard(null, async () => { await DB.admin.resetPin(el.dataset.id, pin.trim()); toast(`PIN changed. Tell ${el.dataset.name} their new PIN.`, 'good', 5000); });
+  },
+  'adm.rename': async (el) => {
+    const v = ((await promptBox(`New name for ${el.dataset.name} (they will sign in with it, using the same PIN)`, { type: 'text', value: el.dataset.name })) || '').trim().replace(/\s+/g, ' ');
+    if (!v || v === el.dataset.name) return;
+    if (v.length < 2 || v.length > 30) return toast('Names should be 2 to 30 characters.', 'error');
+    guard(null, async () => {
+      try { await DB.table('hh_players').update({ id: el.dataset.id }, { name: v, name_key: v.toLowerCase() }); }
+      catch (e) { if (/duplicate|unique/i.test(e.message)) throw new Error('Someone already uses that name.'); throw e; }
+      adminDone(`Renamed to ${v}. Tell them to sign in with the new name.`);
+    });
   },
   'adm.logoutOne': async (el) => {
     if (!(await confirmBox(`Log ${el.dataset.name} out on every phone? They sign back in with their name and PIN.`, 'Log out'))) return;

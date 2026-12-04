@@ -45,7 +45,7 @@ const LMS = {
         <div class="field"><label class="field-label" for="r-trade">Tokens for 1 life (trade)</label><input class="input" id="r-trade" name="trade_cost" type="number" min="1" max="20" value="${d.trade_cost}"/></div>
       </div>
       <p class="muted small">Automatic tokens: half the players, at least ${esc(d.tokens_min)} and at most ${esc(d.tokens_max)}. Everyone gets +${esc(d.tokens_per_round)} each round.</p>
-      <label class="switch"><input type="checkbox" name="nicknames" ${d.nicknames ? 'checked' : ''}/> Nicknames (everyone picks one; real names shown at the end)</label>
+      <label class="switch"><input type="checkbox" name="nicknames" ${d.nicknames ? 'checked' : ''}/> Nicknames (players may pick one before the start; they stay secret)</label>
       <label class="switch"><input type="checkbox" name="no_hiding" ${d.no_hiding ? 'checked' : ''}/> No hiding: when ${esc(d.no_hiding_at)} or fewer are left, anyone who doesn't attack in a round loses a life</label>
       <label class="switch"><input type="checkbox" name="chat" ${d.chat ? 'checked' : ''}/> Group chat on</label>
       <label class="switch"><input type="checkbox" name="is_public" checked/> Show this room in the public list</label>`;
@@ -163,7 +163,7 @@ const LMS = {
     const missing = nick ? d.players.filter((p) => !p.has_nick).length : 0;
     return `<section class="card">
         ${nick ? `<div class="nick-box"><p class="field-label">Your nickname in this room</p>
-          ${me.nickname ? `<p class="nick-now"><strong>${esc(me.nickname)}</strong></p>` : `<p class="small">Everyone plays under a nickname. Real names are shown when the game ends.</p>`}
+          ${me.nickname ? `<p class="nick-now"><strong>${esc(me.nickname)}</strong></p>` : `<p class="small">Choose a nickname before the moderator starts. If you don't, you'll play under your sign-in name.</p>`}
           <form class="inline-form" data-submit="lms.nick"><label class="sr" for="nick-in">Nickname</label><input class="input" id="nick-in" name="nick" maxlength="20" placeholder="${me.nickname ? 'Change nickname' : 'Choose a nickname'}" autocomplete="off"/>
           <button class="btn btn-primary">${me.nickname ? 'Change' : 'Save'}</button></form></div>` : ''}
         <h2 class="h3">In the room (${d.players.length})</h2>
@@ -173,7 +173,8 @@ const LMS = {
       <section class="card center"><p class="big-wait">${esc(T('lmsWaiting'))}</p>
         ${me.is_host ? `<p class="muted small">You are the moderator (you play too). Ask the room: real names or nicknames?</p>
           <div class="btn-row center"><button class="btn small ${nick ? 'btn-ghost' : 'btn-primary'}" data-act="lms.nickmode" data-on="0">Real names</button><button class="btn small ${nick ? 'btn-primary' : 'btn-ghost'}" data-act="lms.nickmode" data-on="1">Nicknames</button></div>
-          <button class="btn btn-gold btn-block btn-big" data-act="lms.start" ${missing ? 'disabled' : ''}>${missing ? `Waiting for ${missing} nickname${missing === 1 ? '' : 's'}…` : `Start the game (${d.players.length} players)`}</button>` : ''}
+          ${missing ? `<p class="muted small">${missing} player${missing === 1 ? ' has' : 's have'} no nickname yet. If you start now, they play under their sign-in names.</p>` : ''}
+          <button class="btn btn-gold btn-block btn-big" data-act="lms.start">Start the game (${d.players.length} players)</button>` : ''}
       </section>`;
   },
 
@@ -237,11 +238,11 @@ const LMS = {
     const r = d.room, res = d.results || [];
     const reveal = res.some((x) => x.role);
     return `<section class="card center win-card">${ICON('crown', 'ic big')}<h2 class="h2">${r.winner ? esc(r.winner) + ' wins!' : 'No winner this game'}</h2>
-        ${r.winner && r.winner_real && r.winner_real !== r.winner ? `<p>That was <strong>${esc(r.winner_real)}</strong>!</p>` : ''}</section>
+</section>
       <section class="card"><h2 class="h3">Game stats</h2><div class="table-wrap"><table class="table results">
         <thead><tr><th>#</th><th>Player</th>${reveal ? '<th>Role</th>' : ''}<th title="Attacks made">Atk</th><th title="Lives taken">Hits</th><th title="Players knocked out">KOs</th><th title="Attacks that bounced back">Bounced</th><th title="Trades for lives">Trades</th></tr></thead>
         <tbody>${res.map((x) => { const t = App.team(x.team_id); return `<tr class="${x.role === 'bad' ? 'bad-row' : ''}"><td>${x.place || '–'}</td>
-          <td><span class="dot" style="background:${esc(t ? t.color : '#999')}"></span> <strong>${esc(x.name)}</strong>${x.nickname && x.nickname !== x.name ? `<br><small class="muted">as ${esc(x.nickname)}</small>` : ''}</td>
+          <td>${t ? `<span class="dot" style="background:${esc(t.color)}"></span> ` : ''}<strong>${esc(x.name)}</strong></td>
           ${reveal ? `<td>${x.role === 'bad' ? '<span class="tag">bad egg</span>' : ''}</td>` : ''}<td>${x.attacks}</td><td>${x.hits}</td><td>${x.kills}</td><td>${x.bounced}</td><td>${x.trades}</td></tr>`; }).join('')}</tbody></table></div></section>`;
   },
 

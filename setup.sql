@@ -752,7 +752,7 @@ begin
       from hh_room_players where room_id = p_room and role = 'player')
   update hh_room_players rp set place = o.pl from ordered o where rp.room_id = p_room and rp.player_id = o.player_id;
   insert into hh_lms_results(room_id, room_name, game_no, player_id, nickname, role, place, won, attacks, hits, kills)
-  select p_room, r.name, r.round, rp.player_id, rp.nickname, rp.role, rp.place, rp.player_id = w, rp.attacks, rp.hits, rp.kills
+  select p_room, r.name, r.round, rp.player_id, rp.nickname, rp.role, rp.place, coalesce(rp.player_id = w, false), rp.attacks, rp.hits, rp.kills
     from hh_room_players rp where rp.room_id = p_room;
   if w is not null then
     perform hh_room_event(p_room, 'win', hh_rp_name(p_room, w) || ' is the last one standing and wins!');
@@ -918,8 +918,7 @@ begin
   end if;
   select nickname into v_old from hh_room_players where room_id = r.id and player_id = me.id;
   update hh_room_players set nickname = v where room_id = r.id and player_id = me.id;
-  if v_old = '' then perform hh_room_event(r.id, 'join', v || ' joined.');
-  elsif v_old <> v then perform hh_room_event(r.id, 'join', v_old || ' is now called ' || v || '.'); end if;
+  if v_old = '' then perform hh_room_event(r.id, 'join', v || ' joined.'); end if;
   return jsonb_build_object('ok', true, 'nickname', v);
 end $$;
 
@@ -964,10 +963,7 @@ begin
   if r.status not in ('lobby', 'ended') then raise exception 'This game is already running.'; end if;
   select count(*) into n from hh_room_players where room_id = r.id;
   if n < v_min then raise exception 'You need at least % players to start.', v_min; end if;
-  if coalesce((r.rules->>'nicknames')::boolean, false) then
-    select count(*) into v_missing from hh_room_players where room_id = r.id and nickname = '';
-    if v_missing > 0 then raise exception 'Waiting for % player(s) to choose a nickname.', v_missing; end if;
-  end if;
+  -- Players who have not chosen a nickname by now simply play under their sign-in name
   bad := coalesce((r.rules->>'bad_eggs')::int, 0);
   if bad <= 0 then bad := greatest(1, floor(n / greatest(coalesce((r.rules->>'bad_ratio')::numeric, 8), 1))::int); end if;
   if n - bad < 2 then bad := greatest(n - 2, 0); end if;
@@ -1179,7 +1175,7 @@ begin
   v_in := found;
   v_cd := coalesce((r.rules->>'cooldown')::numeric, 0);
   v_nick := coalesce((r.rules->>'nicknames')::boolean, false);
-  v_hide_names := v_nick and r.status <> 'ended';
+  v_hide_names := v_nick;   -- with nicknames, team colours stay hidden (they could give people away)
   v_delay := greatest(coalesce((r.rules->>'investigate_delay')::int, 60), 0);
   if v_in and mine.investigate_at is not null then
     v_inv := jsonb_build_object('target', hh_rp_name(r.id, mine.investigated),
@@ -1196,7 +1192,7 @@ begin
               'rules', r.rules, 'host_id', r.host_player_id,
               'host', (select name from hh_players where id = r.host_player_id),
               'winner', case when r.winner_player_id is null then null else hh_rp_name(r.id, r.winner_player_id) end,
-              'winner_real', (select name from hh_players where id = r.winner_player_id)),
+              'winner_real', null),
     'me', case when v_in then jsonb_build_object('in', true, 'role', mine.role, 'lives', mine.lives, 'alive', mine.alive,
               'tokens', mine.tokens, 'nickname', mine.nickname, 'offer', to_jsonb(mine.offer), 'ability', mine.ability,
               'shield', mine.shield, 'redirect', mine.redirect, 'attacked_turn', mine.attacked_turn,
@@ -1204,15 +1200,16 @@ begin
               'next_attack_at', case when mine.last_attack_at is null then null else mine.last_attack_at + make_interval(secs => greatest(v_cd, 1)) end)
               else jsonb_build_object('in', false, 'is_host', false) end,
     'players', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id,
-                  'name', case when v_nick and rp.nickname <> '' then rp.nickname when v_hide_names then '(choosing a nickname)' else p.name end,
+                  'name', case when v_nick and rp.nickname <> '' then rp.nickname when v_nick and r.status = 'lobby' then '(choosing a nickname)' else p.name end,
                   'has_nick', rp.nickname <> '',
                   'team_id', case when v_hide_names then null else p.team_id end,
                   'alive', rp.alive,
                   'role', case when r.status = 'ended' and coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end)
                   order by rp.alive desc, lower(case when v_nick and rp.nickname <> '' then rp.nickname else p.name end)), '[]'::jsonb)
                   from hh_room_players rp join hh_players p on p.id = rp.player_id where rp.room_id = r.id),
-    'results', case when r.status = 'ended' then (select coalesce(jsonb_agg(jsonb_build_object('name', p.name, 'nickname', rp.nickname,
-                  'team_id', p.team_id, 'role', case when coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end,
+    'results', case when r.status = 'ended' then (select coalesce(jsonb_agg(jsonb_build_object(
+                  'name', case when v_nick and rp.nickname <> '' then rp.nickname else p.name end,
+                  'team_id', case when v_nick then null else p.team_id end, 'role', case when coalesce((r.rules->>'reveal_roles_at_end')::boolean, true) then rp.role else null end,
                   'place', rp.place, 'attacks', rp.attacks, 'hits', rp.hits, 'kills', rp.kills, 'bounced', rp.bounced,
                   'trades', rp.trades, 'abilities', rp.abilities_used, 'alive', rp.alive)
                   order by rp.place nulls last, rp.role, p.name), '[]'::jsonb)
@@ -1300,20 +1297,15 @@ begin
                     from hh_rooms r join hh_room_players rp on rp.room_id = r.id where rp.player_id = me.id and r.status in ('lobby', 'live'))));
 end $$;
 
--- Change your name (and optionally your PIN) without signing out
+-- Change your PIN without signing out (names can only be changed by admins)
 create or replace function hh_profile_update(p_token text, p_name text, p_pin_old text, p_pin_new text) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare me hh_players; v_name text := regexp_replace(trim(coalesce(p_name, '')), '\s+', ' ', 'g'); v_old text;
 begin
   me := hh_me(p_token);
   v_old := me.name;
-  if v_name <> '' and v_name <> me.name then
-    if length(v_name) < 2 or length(v_name) > 30 then raise exception 'Your name should be 2 to 30 characters.'; end if;
-    if exists (select 1 from hh_players where name_key = lower(v_name) and id <> me.id) then
-      raise exception 'Someone already uses that name. Add your surname or an initial.';
-    end if;
-    update hh_players set name = v_name, name_key = lower(v_name) where id = me.id;
-    insert into hh_audit(actor, action, target) values ('player: ' || v_old, 'changed name to', v_name);
+  if v_name <> '' and lower(v_name) <> lower(me.name) then
+    raise exception 'Names can only be changed by an admin.';
   end if;
   if coalesce(p_pin_new, '') <> '' then
     if coalesce(p_pin_new, '') !~ '^[0-9]{4,8}$' then raise exception 'Your new PIN should be 4 to 8 digits.'; end if;
