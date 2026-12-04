@@ -40,41 +40,206 @@ const Lyrics = {
 // CHARADES (player screen)
 // ════════════════════════════════════════════════════════════════════════════
 const Charades = {
-  data: null, tick: null, lastWord: null,
+  data: null, tick: null, queue: [], idx: 0, roundKey: null, pending: Promise.resolve(), dismissed: null,
+  orient: LS.get('hh:chOrient', 'landscape'), flip: LS.get('hh:chFlip', false), swap: LS.get('hh:chSwap', false),
+  sensorOn: false, gotMotion: false, neutral: null, armed: true, holdSince: 0, holdDir: 0, pitch: 0, testing: false, wake: null,
+
   async load() {
     const d = await DB.games.charades(App.token);
     App.offset = Date.parse(d.now) - Date.now();
-    const changed = this.data && (d.word || d.hidden) && d.started_at !== this.data.started_at;
+    const key = d.starts_at || null;
+    if (d.is_actor && d.queue && key !== this.roundKey) { this.roundKey = key; this.queue = d.queue; this.idx = d.idx; this.neutral = null; this.armed = true; }
+    if (d.is_actor && d.idx > this.idx) this.idx = d.idx;
     this.data = d; this.draw();
-    if (changed && navigator.vibrate) navigator.vibrate(50);
   },
+  word(id) { const w = this.queue[id]; return w ? w.word : null; },
+  left(iso) { if (!iso) return 0; return Math.max(0, Math.ceil((Date.parse(iso) - App.serverNow()) / 1000)); },
+  gameMode() { const d = this.data; return d && d.is_actor && ['ready', 'live', 'paused', 'over'].includes(d.status) && this.dismissed !== (d.status === 'over' ? d.starts_at : '_'); },
+
+  // ─── Screens for everyone except the game phone ───────────────────────────
   draw() {
-    const d = this.data, box = $('#charades'); if (!d || !box) return;
-    const gt = d.guessing_team && App.team(d.guessing_team);
-    const banner = gt ? `<div class="guess-banner" style="--c:${esc(gt.color)};--ink:${inkFor(gt.color)}">${esc(T('charadesGuessing', { team: gt.name }))}${d.actor ? `<small>${esc(T('charadesActor', { name: d.actor }))}</small>` : ''}</div>` : '';
+    const d = this.data; if (!d) return;
+    if (this.gameMode() || this.testing) { this.drawGame(); } else { this.closeGame(); }
+    const box = $('#charades'); if (!box) return;
+    const t = d.team && App.team(d.team);
+    const banner = t ? `<div class="guess-banner" style="--c:${esc(t.color)};--ink:${inkFor(t.color)}">${esc(T('charadesGuessing', { team: t.name }))}
+        <small>${d.actor ? esc(T('charadesActor', { name: d.actor })) : ''}${d.guesser ? ` · ${esc(T('charadesGuesser', { name: d.guesser }))}` : ''}</small></div>` : '';
+    const live = d.status === 'live' && this.left(d.starts_at) === 0, count = `<p class="ch-count">✓ ${d.correct} ${esc(T('charadesCorrect'))} · ↷ ${d.passes} ${esc(T('charadesPassed'))}</p>`;
     let main;
-    if (!d.shown) main = `<div class="word-card wait">${ICON('mask', 'ic big')}<p>${esc(T('charadesWaiting'))}</p></div>`;
-    else if (d.hidden) main = `<div class="word-card nopeek">${ICON('mask', 'ic big')}<p class="nopeek-txt">${esc(T('charadesNoPeek'))}</p></div>`;
-    else main = `<div class="word-card ${d.is_actor ? 'actor' : ''}">${d.is_actor ? `<p class="eyebrow">${esc(T('charadesYouAct'))}</p>` : ''}
-        ${d.category ? `<p class="word-cat">${esc(d.category)}</p>` : ''}<p class="the-word">${esc(d.word)}</p></div>`;
-    const timer = d.timer && d.started_at && d.shown
-      ? `<p class="word-timer" data-ends="${Date.parse(d.started_at) + d.timer * 1000}">${this.left(Date.parse(d.started_at) + d.timer * 1000)}</p>` : '';
+    if (d.is_actor && d.status !== 'idle') main = `<div class="word-card actor"><p>${esc(T('charadesYouAreActor'))}</p><button class="btn btn-gold btn-big" data-act="ch.open">${esc(T('charadesOpenGame'))}</button></div>`;
+    else if (d.status === 'idle' || !d.status) main = `<div class="word-card wait">${ICON('mask', 'ic big')}<p>${esc(T('charadesWaiting'))}</p></div>`;
+    else if (d.status === 'ready' || (d.status === 'live' && !live)) main = `<div class="word-card wait">${ICON('mask', 'ic big')}<p class="nopeek-txt">${esc(T('charadesGetReady'))}</p></div>`;
+    else if (d.status === 'over') main = `<div class="word-card"><p class="eyebrow">${esc(T('charadesRoundOver'))}</p><p class="the-word small-word">${d.correct} ${esc(T('charadesCorrect'))}</p>${t ? `<p>+${d.correct * (d.points || 0)} ${esc(T('pointsUnit'))} → ${esc(t.name)}</p>` : ''}
+        ${(d.log || []).length ? `<ul class="ch-log">${d.log.map((l) => `<li class="${l.ok ? 'ok' : 'no'}">${l.ok ? '✓' : '↷'} ${esc(l.word || '')}</li>`).join('')}</ul>` : ''}</div>`;
+    else if (d.hidden) main = `<div class="word-card nopeek">${ICON('mask', 'ic big')}<p class="nopeek-txt">${esc(d.is_guesser ? T('charadesYouGuess') : T('charadesNoPeek'))}</p>${count}</div>`;
+    else main = `<div class="word-card">${d.status === 'paused' ? `<p class="eyebrow">${esc(T('charadesPaused'))}</p>` : ''}<p class="the-word">${esc(d.word || '…')}</p>${count}</div>`;
+    const timer = d.status === 'live' && live ? `<p class="word-timer" data-ends="${esc(d.ends_at)}">${this.left(d.ends_at)}s</p>` : '';
     box.innerHTML = `<header class="game-hero">${ICON('mask', 'ic')}<div><h1 class="h1">${esc(T('charadesTitle'))}</h1><p class="small">${esc(T('charadesTagline'))}</p></div></header>
-      ${banner}${main}${timer}`;
+      ${banner}${main}${timer}<div class="btn-row center"><button class="btn btn-ghost small" data-act="ch.test">📱 ${esc(T('charadesTestTilt'))}</button></div>`;
     clearInterval(this.tick);
-    if (timer) this.tick = setInterval(() => { const el = $('#charades .word-timer'); if (!el) return clearInterval(this.tick); el.textContent = this.left(Number(el.dataset.ends)); el.classList.toggle('low', Number(el.dataset.ends) - App.serverNow() < 10000); }, 250);
+    if (timer) this.tick = setInterval(() => { const el = $('#charades .word-timer'); if (!el) return clearInterval(this.tick); const n = this.left(el.dataset.ends); el.textContent = n + 's'; el.classList.toggle('low', n <= 10); }, 250);
   },
-  left(end) { const n = Math.max(0, Math.ceil((end - App.serverNow()) / 1000)); return n ? `${n}s` : "Time's up!"; },
+
+  // ─── The game phone (actor) ───────────────────────────────────────────────
+  overlay() {
+    let o = $('#hu');
+    if (!o) { o = document.createElement('div'); o.id = 'hu'; o.className = 'hu'; document.body.appendChild(o); document.body.classList.add('hu-on'); }
+    const wantLand = this.orient === 'landscape', portraitWin = window.innerHeight > window.innerWidth;
+    o.classList.toggle('rot', wantLand && portraitWin);
+    o.classList.toggle('flip', !!this.flip);
+    return o;
+  },
+  closeGame() {
+    const o = $('#hu'); if (!o) return;
+    o.remove(); document.body.classList.remove('hu-on');
+    cancelAnimationFrame(this.raf); this.stopSensor(); this.releaseWake();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  },
+  drawGame() {
+    const d = this.data || {}, o = this.overlay();
+    const tools = `<div class="hu-tools"><button data-act="ch.orient">${this.orient === 'landscape' ? '⟲ Portrait' : '⟳ Landscape'}</button><button data-act="ch.flip">↻ Flip</button><button data-act="ch.close">✕</button></div>`;
+    if (this.testing) {
+      o.className = o.className.replace(/\bst-\S+/g, '') + ' st-test';
+      o.innerHTML = `${tools}<div class="hu-mid"><p class="hu-small">${esc(T('charadesTestHelp'))}</p><p class="hu-word" id="hu-test">—</p><p class="hu-small" id="hu-angle"></p>
+        <div class="hu-row"><button class="btn btn-ghost-light" data-act="ch.swap">${esc(T('charadesSwap'))}</button><button class="btn btn-gold" data-act="ch.testEnd">${esc(T('charadesDone'))}</button></div></div>`;
+      return;
+    }
+    o.className = o.className.replace(/\bst-\S+/g, '') + ' st-' + d.status;
+    if (d.status === 'ready') {
+      o.innerHTML = `${tools}<div class="hu-mid"><p class="hu-small">${esc(T('charadesActorHelp', { name: d.guesser || 'the guesser' }))}</p>
+        <p class="hu-rules"><span class="ok">⬇ ${esc(T('charadesDown'))}</span><span class="no">⬆ ${esc(T('charadesUp'))}</span></p>
+        <button class="btn btn-gold btn-big" data-act="ch.go">${esc(T('charadesTapStart'))}</button>
+        <p class="hu-small muted-light">${esc(T('charadesRotateTip'))}</p></div>`;
+    } else if (d.status === 'live') {
+      const cd = this.left(d.starts_at);
+      if (cd > 0) { o.innerHTML = `${tools}<div class="hu-mid"><p class="hu-count">${cd}</p><p class="hu-small">${esc(T('charadesOnForehead'))}</p></div>`; }
+      else {
+        const w = this.word(this.idx), n = this.left(d.ends_at);
+        o.innerHTML = `${tools}<div class="hu-mid">${w ? `<p class="hu-word">${esc(w)}</p>` : `<p class="hu-word">${esc(T('charadesNoMore'))}</p>`}</div>
+          <div class="hu-foot"><span id="hu-time" class="${n <= 10 ? 'low' : ''}">${n}s</span><span>✓ ${this.correctLocal()}</span></div>
+          ${Settings.get().charades.tapBackup ? `<button class="hu-tap no" data-act="ch.mark" data-ok="0" aria-label="Pass">↷</button><button class="hu-tap ok" data-act="ch.mark" data-ok="1" aria-label="Correct">✓</button>` : ''}
+          ${this.sensorOn && !this.gotMotion ? `<p class="hu-warn">${esc(T('charadesNoSensor'))}</p>` : ''}`;
+      }
+      this.loop();
+    } else if (d.status === 'paused') {
+      o.innerHTML = `${tools}<div class="hu-mid"><p class="hu-word">${esc(T('charadesPaused'))}</p></div>`;
+    } else if (d.status === 'over') {
+      this.stopSensor(); this.releaseWake();
+      o.innerHTML = `${tools}<div class="hu-mid scroll"><p class="hu-small">${esc(T('charadesRoundOver'))}</p><p class="hu-word">${d.correct} ✓</p>
+        <ul class="ch-log light">${(d.log || []).map((l) => `<li class="${l.ok ? 'ok' : 'no'}">${l.ok ? '✓' : '↷'} ${esc(l.word || '')}</li>`).join('')}</ul>
+        <button class="btn btn-gold" data-act="ch.close">${esc(T('charadesDone'))}</button></div>`;
+    }
+  },
+  correctLocal() { return (this.data && this.data.correct) || 0; },
+  loop() {
+    cancelAnimationFrame(this.raf);
+    const step = () => {
+      const d = this.data; if (!d || d.status !== 'live' || !$('#hu')) return;
+      const cd = this.left(d.starts_at);
+      if (cd > 0) { const el = $('#hu .hu-count'); if (el && el.textContent !== String(cd)) el.textContent = cd; }
+      else if ($('#hu .hu-count')) { this.neutral = null; this.drawGame(); return; }
+      else { const n = this.left(d.ends_at), el = $('#hu-time'); if (el) { el.textContent = n + 's'; el.classList.toggle('low', n <= 10); }
+        if (n <= 0 && !this.ended) { this.ended = true; this.flash('end'); setTimeout(() => { this.ended = false; this.load().catch(() => {}); }, 3500); } }
+      this.raf = requestAnimationFrame(step);
+    };
+    this.raf = requestAnimationFrame(step);
+  },
+  flash(kind) {
+    const o = $('#hu'); if (!o) return;
+    o.classList.remove('fl-ok', 'fl-no', 'fl-end'); void o.offsetWidth; o.classList.add('fl-' + kind);
+    if (navigator.vibrate) navigator.vibrate(kind === 'ok' ? 60 : kind === 'no' ? [30, 40, 30] : 300);
+    try {
+      const ctx = this.ctx || (this.ctx = new (window.AudioContext || window.webkitAudioContext)()); const t = ctx.currentTime;
+      (kind === 'ok' ? [660, 990] : kind === 'no' ? [330, 250] : [440, 440, 440]).forEach((f, i) => { const os = ctx.createOscillator(), g = ctx.createGain(); os.frequency.value = f; os.connect(g); g.connect(ctx.destination);
+        g.gain.setValueAtTime(0.25, t + i * 0.12); g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.12 + 0.11); os.start(t + i * 0.12); os.stop(t + i * 0.12 + 0.12); });
+    } catch (_) {}
+  },
+  mark(ok) {
+    const d = this.data; if (!d || d.status !== 'live' || this.left(d.starts_at) > 0 || this.left(d.ends_at) <= 0) return;
+    if (this.idx >= this.queue.length) return;
+    const i = this.idx; this.idx += 1; if (ok) d.correct += 1; else d.passes += 1;
+    this.flash(ok ? 'ok' : 'no'); this.drawGame();
+    this.pending = this.pending.then(() => DB.games.mark(App.token, i, ok)).catch((e) => toast(e.message, 'error'));
+  },
+
+  // ─── Tilt sensor ─────────────────────────────────────────────────────────
+  // Phone on the forehead, screen facing out. Head down = screen faces the floor = correct; head up = pass.
+  async enableSensor() {
+    const ask = async (C) => { if (C && typeof C.requestPermission === 'function') { const r = await C.requestPermission(); if (r !== 'granted') throw new Error(T('charadesSensorDenied')); } };
+    await ask(window.DeviceMotionEvent); await ask(window.DeviceOrientationEvent).catch(() => {});
+    if (!this.onMotion) this.onMotion = (e) => this.motion(e);
+    window.addEventListener('devicemotion', this.onMotion);
+    // iPhones report the screen-up direction with the opposite sign to Android. Start from the platform
+    // default, then confirm with the first reading: when "Tap to start" is pressed the screen faces the actor.
+    const ua = navigator.userAgent || '';
+    this.zSign = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? -1 : 1;
+    this.calibrate = true;
+    this.sensorOn = true; this.gotMotion = false; this.neutral = null; this.armed = true;
+    setTimeout(() => { if (this.sensorOn && !this.gotMotion && $('#hu')) this.drawGame(); }, 2500);
+  },
+  stopSensor() { if (this.onMotion) window.removeEventListener('devicemotion', this.onMotion); this.sensorOn = false; },
+  motion(e) {
+    const g = e.accelerationIncludingGravity; if (!g || g.z == null) return;
+    this.gotMotion = true;
+    const mag = Math.hypot(g.x || 0, g.y || 0, g.z || 0) || 9.81;
+    if (this.calibrate) { this.calibrate = false; if (Math.abs(g.z) / mag > 0.35) this.zSign = Math.sign(g.z); }
+    let up = (this.zSign || 1) * g.z / mag; if (this.swap) up = -up;
+    const pitch = Math.asin(Math.max(-1, Math.min(1, up))) * 180 / Math.PI;   // +90 = screen to the sky, −90 = screen to the floor
+    this.pitch = pitch;
+    const d = this.data || {}, playing = !this.testing && d.status === 'live' && this.left(d.starts_at) === 0;
+    if (this.neutral == null && (playing || this.testing)) this.neutral = pitch;
+    if (this.neutral == null) return;
+    const delta = pitch - this.neutral, T0 = Number(Settings.get().charades.tiltAngle) || 40, now = performance.now();
+    if (this.testing) { const a = $('#hu-angle'); if (a) a.textContent = `${Math.round(delta)}°`; }
+    if (!this.armed) { if (Math.abs(delta) < T0 / 2) { if (!this.backSince) this.backSince = now; if (now - this.backSince > 200) { this.armed = true; this.backSince = 0; } } else this.backSince = 0; return; }
+    const dir = delta <= -T0 ? 1 : delta >= T0 ? -1 : 0;      // 1 = down (correct), −1 = up (pass)
+    if (!dir) { this.holdDir = 0; return; }
+    if (dir !== this.holdDir) { this.holdDir = dir; this.holdSince = now; return; }
+    if (now - this.holdSince < 150) return;
+    this.armed = false; this.holdDir = 0;
+    if (this.testing) { const t = $('#hu-test'); if (t) t.textContent = dir === 1 ? `⬇ ${T('charadesDown')}` : `⬆ ${T('charadesUp')}`; this.flash(dir === 1 ? 'ok' : 'no'); }
+    else if (playing) this.mark(dir === 1);
+  },
+  async wakeLock() { try { if ('wakeLock' in navigator) this.wake = await navigator.wakeLock.request('screen'); } catch (_) {} },
+  releaseWake() { try { if (this.wake) this.wake.release(); } catch (_) {} this.wake = null; },
+  async goLandscape() {
+    if (this.orient !== 'landscape') return;
+    try { if (document.documentElement.requestFullscreen && !document.fullscreenElement) await document.documentElement.requestFullscreen(); if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape'); } catch (_) { /* iPhone: the screen is drawn sideways instead */ }
+    setTimeout(() => this.overlay(), 300);
+  },
 };
+
+window.addEventListener('resize', () => { if ($('#hu')) Charades.overlay(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && Charades.wake && $('#hu')) Charades.wakeLock(); });
 
 VIEWS.charades = {
   render() {
     if (!Settings.get().charades.enabled) return `<p class="muted center">${esc(T('charadesOff'))}</p>`;
     return '<div id="charades" class="game-screen"><div class="skeleton"></div></div>';
   },
-  mounted() { if (Settings.get().charades.enabled) Poll.every('games', () => Settings.get().poll.games, () => Charades.load()); },
-  unmount() { Poll.stop('games'); clearInterval(Charades.tick); },
+  mounted() {
+    Charades.dismissed = null;
+    if (Settings.get().charades.enabled) Poll.every('games', () => (Charades.gameMode() ? 2 : Settings.get().poll.games), () => Charades.load());
+  },
+  unmount() { Poll.stop('games'); clearInterval(Charades.tick); Charades.testing = false; Charades.closeGame(); },
 };
+
+Object.assign(ACTIONS, {
+  'ch.go': (el) => guard(el, async () => {
+    try { await Charades.enableSensor(); } catch (e) { toast(e.message, 'error', 6000); }
+    await Charades.wakeLock(); await Charades.goLandscape();
+    await DB.games.go(App.token); await Charades.load();
+  }),
+  'ch.mark': (el) => Charades.mark(el.dataset.ok === '1'),
+  'ch.open': () => { Charades.dismissed = null; Charades.draw(); },
+  'ch.close': () => { const d = Charades.data || {}; if (Charades.testing) { Charades.testing = false; Charades.stopSensor(); Charades.closeGame(); Charades.draw(); return; }
+    if (d.status === 'live' && !confirm(T('charadesLeaveConfirm'))) return; Charades.dismissed = d.status === 'over' ? d.starts_at : '_'; Charades.closeGame(); Charades.draw(); },
+  'ch.orient': () => { Charades.orient = Charades.orient === 'landscape' ? 'portrait' : 'landscape'; LS.set('hh:chOrient', Charades.orient); if (Charades.orient === 'landscape') Charades.goLandscape(); else { try { screen.orientation.unlock(); } catch (_) {} } Charades.overlay(); },
+  'ch.flip': () => { Charades.flip = !Charades.flip; LS.set('hh:chFlip', Charades.flip); Charades.overlay(); },
+  'ch.swap': () => { Charades.swap = !Charades.swap; LS.set('hh:chSwap', Charades.swap); toast(T('charadesSwapped'), 'info'); },
+  'ch.test': async (el) => { Charades.testing = true; try { await Charades.enableSensor(); } catch (e) { toast(e.message, 'error', 6000); } Charades.neutral = null; await Charades.goLandscape(); Charades.drawGame(); },
+  'ch.testEnd': () => { Charades.testing = false; Charades.stopSensor(); Charades.closeGame(); Charades.draw(); },
+});
 
 // ════════════════════════════════════════════════════════════════════════════
 // KARAOKE (player screen)
@@ -217,35 +382,57 @@ if (typeof ADMIN !== 'undefined') {
 
   const charades = {
     label: 'Charades',
-    intro: 'Load the words before the game. During the game: pick the team that is guessing (and the actor, if you like), then tap Next word. Everyone else sees the word on their phone; the guessing team does not.',
+    intro: 'Heads-up charades. Pick the guessing team, the actor and the guesser, then tap "Get ready". The actor\'s phone becomes the game phone: it goes on the guesser\'s forehead, facing the actor. Head down = correct (+points), head up = pass. Other teams see each word on their phones; the guessing team does not.',
     async render() {
       const [words, players] = await Promise.all([DB.table('hh_charades_words').list('sort'), DB.table('hh_players').list('name')]);
       words.sort((a, b) => a.sort - b.sort || a.id - b.id);
       AdminApp.cache.ch = { words, players };
       const left = words.filter((w) => !w.used).length;
-      return `<div id="ch-live">${await this.live()}</div>
+      clearInterval(AdminApp.cache.chTimer);
+      AdminApp.cache.chTimer = setInterval(() => { if (!$('#ch-live')) return clearInterval(AdminApp.cache.chTimer); chLive(true); }, 2000);
+      return `<div id="ch-setup">${await this.setup()}</div><div id="ch-live">${await this.live()}</div>
         ${box(`Words (${words.length}, ${left} not used yet)`, `<form class="row-form" data-submit="adm.chAdd"><div class="grid2">
             <div class="field wide"><label class="field-label" for="ch-new">Add words, one per line</label><textarea class="input" id="ch-new" name="words" rows="4" placeholder="Stethoscope&#10;Appendix&#10;Night call"></textarea></div>
             <div class="field"><label class="field-label" for="ch-cat">Category for these words (optional)</label><input class="input" id="ch-cat" name="category" placeholder="e.g. Medical"/></div></div>
             <div class="btn-row"><label class="switch"><input type="checkbox" name="shuffle" checked/> Shuffle the order</label><span class="grow"></span><button class="btn btn-gold">Add words</button></div></form>
+          <p class="muted small">A 60-second round can get through 15 or more words, so load plenty (at least 20 per round you plan).</p>
           ${words.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Word</th><th>Category</th><th>Used</th><th></th></tr></thead><tbody>${words.map((w) => `<tr class="${w.used ? 'muted' : ''}">
             <td><strong>${esc(w.word)}</strong></td><td>${esc(w.category)}</td><td>${w.used ? '✓' : ''}</td>
-            <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.ch" data-do="word" data-v="${w.id}">Use now</button><button class="btn small btn-ghost" data-act="adm.del" data-table="hh_charades_words" data-id="${w.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No words yet.</p>'}
+            <td class="nowrap"><button class="btn small btn-ghost" data-act="adm.del" data-table="hh_charades_words" data-id="${w.id}">Delete</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No words yet.</p>'}
           <div class="btn-row"><button class="btn btn-ghost" data-act="adm.ch" data-do="reset_used">Use all words again</button><button class="btn btn-ghost" data-act="adm.chClearWords">Delete every word</button></div>`)}
-        ${box('Charades settings', `<div class="set-grid">${F('Charades shown in the menu', 'charades.enabled', 'bool')}${F('Show a countdown timer on phones', 'charades.showTimer', 'bool')}${F('Timer length (seconds)', 'charades.timerSeconds', 'number')}
-          ${F('"Got it" gives points automatically', 'charades.autoPoints', 'bool', 'Off: you enter Charades points yourself in Scores.')}${F('Points for each word guessed', 'charades.gotItPoints', 'number')}</div>${saveBtn()}`)}`;
+        ${box('Charades settings', `<div class="set-grid">${F('Charades shown in the menu', 'charades.enabled', 'bool')}${F('Round length (seconds)', 'charades.roundSeconds', 'number')}
+          ${F('Points per correct word', 'charades.pointsPerWord', 'number')}${F('Tilt needed to count (degrees)', 'charades.tiltAngle', 'number', 'Lower = more sensitive. 35 to 50 works well.')}
+          ${F('Show tap buttons on the game phone as a backup', 'charades.tapBackup', 'bool')}</div>${saveBtn()}`)}`;
     },
-    async live() {
-      const s = await chState(), { words, players } = AdminApp.cache.ch;
-      const w = s.word_id && words.find((x) => x.id === s.word_id);
-      const team = s.guessing_team, auto = Settings.get().charades.autoPoints;
-      return box('Run the game', `<div class="ch-now"><p class="eyebrow">On phones now</p><p class="the-word small-word">${w && s.shown ? esc(w.word) : '<span class="muted">nothing</span>'}</p>${w && !s.shown ? `<small class="muted">Hidden: ${esc(w.word)}</small>` : ''}</div>
-        <div class="grid2"><div class="field"><label class="field-label">Team guessing (cannot see the word)</label><select class="input" data-change="adm.chTeam"><option value="">— no one (everyone sees it) —</option>${App.teams.map((t) => `<option value="${t.id}" ${t.id === team ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
-          <div class="field"><label class="field-label">Actor (sees the word on their phone)</label><select class="input" data-change="adm.chActor" ${team ? '' : 'disabled'}><option value="">— none —</option>${players.filter((p) => p.team_id === team).map((p) => `<option value="${p.id}" ${p.id === s.actor_player ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div></div>
-        <div class="btn-row">${auto ? `<button class="btn btn-gold" data-act="adm.ch" data-do="got_it">Got it! (+${esc(Settings.get().charades.gotItPoints)}) → next</button><button class="btn" data-act="adm.ch" data-do="skip">Skip → next</button>`
-          : `<button class="btn btn-gold btn-big" data-act="adm.ch" data-do="next">Next word</button>`}
-          <button class="btn btn-ghost" data-act="adm.ch" data-do="${s.shown ? 'hide' : 'show'}">${s.shown ? 'Hide the word' : 'Show the word'}</button><button class="btn btn-ghost" data-act="adm.ch" data-do="clear">Clear screens</button></div>
-        <p class="muted small">${words.filter((x) => !x.used).length} words left. Words come up in the order of the list below.</p>`);
+    async setup() {
+      const s = await chState(), { players } = AdminApp.cache.ch, cfg = Settings.get().charades;
+      const team = Number(AdminApp.cache.chTeam || s.team) || null;
+      const opts = (sel) => players.filter((p) => p.team_id === team).map((p) => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+      const busy = ['live', 'paused'].includes(s.status);
+      return box('Set up the round', `<form data-submit="adm.chSetup"><div class="grid3">
+          <div class="field"><label class="field-label">Team guessing</label><select class="input" name="team" data-change="adm.chTeamPick" ${busy ? 'disabled' : ''}><option value="">— pick —</option>${App.teams.map((t) => `<option value="${t.id}" ${t.id === team ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select></div>
+          <div class="field"><label class="field-label">Actor (their phone is the game phone)</label><select class="input" name="actor" ${busy || !team ? 'disabled' : ''}><option value="">— pick —</option>${opts(s.actor)}</select></div>
+          <div class="field"><label class="field-label">Guesser (phone on their forehead)</label><select class="input" name="guesser" ${busy || !team ? 'disabled' : ''}><option value="">— pick —</option>${opts(s.guesser)}</select></div>
+          <div class="field"><label class="field-label">Seconds</label><input class="input" name="seconds" type="number" min="10" max="600" value="${esc(s.seconds || cfg.roundSeconds)}" ${busy ? 'disabled' : ''}/></div>
+          <div class="field"><label class="field-label">Points per correct word</label><input class="input" name="points" type="number" value="${esc(s.points ?? cfg.pointsPerWord)}" ${busy ? 'disabled' : ''}/></div></div>
+        <div class="btn-row"><button class="btn btn-primary" ${busy ? 'disabled' : ''}>Save, then get ready</button>
+          <span class="muted small">The actor must be signed in and have Charades open (☰ → Charades). Their phone shows "Tap to start".</span></div></form>`);
+    },
+    async live(quiet) {
+      const s = await chState(), { words } = AdminApp.cache.ch, byId = Object.fromEntries(words.map((w) => [w.id, w.word]));
+      const t = App.team(s.team), name = (id) => ((AdminApp.cache.ch.players.find((p) => p.id === id) || {}).name || '—');
+      const left = s.ends_at ? Math.max(0, Math.ceil((Date.parse(s.ends_at) - App.serverNow()) / 1000)) : null;
+      const cur = s.queue ? byId[s.queue[s.idx || 0]] : null;
+      const st = { idle: 'Not started', ready: 'Waiting for the actor to tap Start', live: 'Playing', paused: 'Paused', over: 'Round over' }[s.status || 'idle'];
+      return box('Round', `<p><span class="tag ${s.status === 'live' ? 'tag-live' : ''}">${esc(st)}</span> ${t ? `· Team <strong>${esc(t.name)}</strong> · actor ${esc(name(s.actor))} · guesser ${esc(name(s.guesser))}` : ''}</p>
+        ${['live', 'paused', 'over'].includes(s.status) ? `<div class="ch-now"><p class="eyebrow">${s.status === 'over' ? 'Result' : `${left ?? '–'}s left · word on the phone`}</p>
+          <p class="the-word small-word">${s.status === 'over' ? `${s.correct || 0} correct` : esc(cur || '…')}</p><p>✓ ${s.correct || 0} · ↷ ${s.passes || 0}${t ? ` · +${(s.correct || 0) * (s.points || 0)} points to ${esc(t.name)}` : ''}</p>
+          ${(s.log || []).length ? `<ul class="ch-log">${s.log.map((l) => `<li class="${l.ok ? 'ok' : 'no'}">${l.ok ? '✓' : '↷'} ${esc(byId[l.id] || '?')}</li>`).join('')}</ul>` : ''}</div>` : ''}
+        <div class="btn-row">${s.status === 'idle' || s.status === 'over' || !s.status ? `<button class="btn btn-gold btn-big" data-act="adm.ch" data-do="ready" ${s.team && s.actor ? '' : 'disabled'}>${s.status === 'over' ? 'Next round (same people)' : 'Get ready'}</button>` : ''}
+          ${s.status === 'live' ? '<button class="btn" data-act="adm.ch" data-do="pause">Pause</button>' : ''}${s.status === 'paused' ? '<button class="btn btn-gold" data-act="adm.ch" data-do="resume">Resume</button>' : ''}
+          ${['ready', 'live', 'paused'].includes(s.status) ? '<button class="btn btn-ghost" data-act="adm.ch" data-do="end">End round</button>' : ''}
+          ${s.status === 'over' ? '<button class="btn btn-ghost" data-act="adm.ch" data-do="clear">Clear screens</button>' : ''}</div>
+        <p class="muted small">Points are added the moment each word is guessed. Undo any of them in Scores → History.</p>`);
     },
   };
 
@@ -300,19 +487,18 @@ if (typeof ADMIN !== 'undefined') {
   entries.forEach(([k, v]) => { ADMIN[k] = v; if (k === 'hunt') { ADMIN.charades = charades; ADMIN.karaoke = karaoke; } });
   if (!ADMIN.charades) Object.assign(ADMIN, { charades, karaoke });
 
-  const chLive = async () => { const el = $('#ch-live'); if (el) el.innerHTML = await ADMIN.charades.live(); };
+  const chLive = async (quiet) => { const el = $('#ch-live'); if (!el) return; const h = await ADMIN.charades.live(quiet); if ($('#ch-live')) $('#ch-live').innerHTML = h; };
+  const chSetup = async () => { const el = $('#ch-setup'); if (el) el.innerHTML = await ADMIN.charades.setup(); };
   const kLive = async () => { const el = $('#k-live'); if (el) el.innerHTML = await ADMIN.karaoke.live(); };
 
   Object.assign(ACTIONS, {
     'adm.ch': (el) => guard(el, async () => {
       const d = el.dataset.do;
+      if (d === 'end' && !(await confirmBox('End this round now?', 'End round'))) return;
       await DB.admin.charades(d, el.dataset.v ?? null);
-      if (d === 'reset_used' || d === 'word' || d === 'next' || d === 'got_it' || d === 'skip') {
-        AdminApp.cache.ch.words = await DB.table('hh_charades_words').list('sort');
-        AdminApp.cache.ch.words.sort((a, b) => a.sort - b.sort || a.id - b.id);
-      }
-      if (d === 'reset_used' || d === 'word') AdminApp.redraw(); else await chLive();
-      if (d === 'got_it') toast('Points given.', 'good');
+      if (d === 'reset_used') { AdminApp.redraw(); return; }
+      if (d === 'ready') toast('Ready! The actor taps "Tap to start" on their phone.', 'good', 5000);
+      await chLive(); await chSetup();
     }),
     'adm.chClearWords': async (el) => {
       if (!(await confirmBox('Delete every Charades word?', 'Delete all'))) return;
@@ -352,6 +538,15 @@ if (typeof ADMIN !== 'undefined') {
     }),
   });
   Object.assign(SUBMITS, {
+    'adm.chSetup': (form, btn) => guard(btn, async () => {
+      const v = { team: form.team.value, actor: form.actor.value, guesser: form.guesser.value, seconds: form.seconds.value, points: form.points.value };
+      if (!v.team || !v.actor) return toast('Pick the team and the actor.', 'error');
+      if (v.guesser && v.guesser === v.actor) return toast('The actor and the guesser must be different people.', 'error');
+      await DB.admin.charades('setup', JSON.stringify(v));
+      await DB.admin.charades('ready');
+      toast('Ready! The actor taps "Tap to start" on their phone.', 'good', 5000);
+      await chLive(); await chSetup();
+    }),
     'adm.chAdd': (form, btn) => guard(btn, async () => {
       let words = form.words.value.split(/\r?\n/).map((w) => w.trim()).filter(Boolean);
       if (!words.length) return toast('Type at least one word.', 'error');
@@ -371,8 +566,7 @@ if (typeof ADMIN !== 'undefined') {
     }),
   });
   Object.assign(CHANGES, {
-    'adm.chTeam': (el) => guard(null, async () => { await DB.admin.charades('team', el.value || null); await chLive(); }),
-    'adm.chActor': (el) => guard(null, async () => { await DB.admin.charades('actor', el.value || null); await chLive(); }),
+    'adm.chTeamPick': (el) => { AdminApp.cache.chTeam = Number(el.value) || null; chSetup(); },
     'adm.kNow': (el) => guard(null, async () => { await DB.admin.karaoke(el.value ? 'now' : 'clear', el.value || null); await kLive(); }),
   });
 }

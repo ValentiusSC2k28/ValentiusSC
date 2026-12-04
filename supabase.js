@@ -109,6 +109,8 @@ const DB = (() => {
   // ═══ OTHER ONLINE GAMES ═══════════════════════════════════════════════════
   const games = {
     charades: (t) => rpc('hh_charades_view', { p_token: t }),
+    go: (t) => rpc('hh_charades_go', { p_token: t }),
+    mark: (t, idx, ok) => rpc('hh_charades_mark', { p_token: t, p_idx: idx, p_ok: !!ok }),
     karaoke: (t, have) => rpc('hh_karaoke_view', { p_token: t, p_have: have || null }),
     rate: (t, song, score) => rpc('hh_karaoke_rate', { p_token: t, p_song: song, p_score: score }),
   };

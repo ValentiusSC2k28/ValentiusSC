@@ -1350,7 +1350,7 @@ begin
     'now_on', jsonb_build_object(
         'activities', (select coalesce(jsonb_agg(title order by sort, id), '[]'::jsonb) from hh_activities where visible and status = 'live'),
         'hunt', coalesce(hh_state_get('hunt')->>'status', 'off') = 'live',
-        'charades', coalesce((ch->>'shown')::boolean, false),
+        'charades', coalesce(ch->>'status', '') in ('ready', 'live', 'paused'),
         'karaoke', (select jsonb_build_object('singer', singer, 'title', title) from hh_karaoke_songs where id = (k->>'song_id')::int),
         'rooms', (select coalesce(jsonb_agg(jsonb_build_object('code', r.code, 'name', r.name, 'status', r.status)), '[]'::jsonb)
                     from hh_rooms r join hh_room_players rp on rp.room_id = r.id where rp.player_id = me.id and r.status in ('lobby', 'live'))));
@@ -1816,58 +1816,132 @@ begin
   return n;
 end $$;
 
--- ─── CHARADES ───────────────────────────────────────────────────────────────
--- State (hh_state 'charades'): word_id, guessing_team, actor_player, shown, started_at. The word itself
--- lives in hh_charades_words (admins only) and reaches phones only through hh_charades_view.
-create or replace function hh_charades_view(p_token text) returns jsonb
-language plpgsql security definer set search_path = public, extensions as $$
-declare me hh_players; s jsonb := hh_state_get('charades'); w hh_charades_words; v_hide boolean; v_actor uuid;
+-- ─── CHARADES (heads-up) ────────────────────────────────────────────────────
+-- One phone (the actor's) goes on the guesser's forehead, facing the actor. Head down = correct
+-- (+points to the guessing team), head up = pass (free). Other teams see the word on their own
+-- phones; the guessing team sees "no peeking". State lives in hh_state 'charades' (word ids only,
+-- never the words, because hh_state is readable by everyone):
+--   status idle|ready|live|paused|over, team, actor, guesser, seconds, points, starts_at, ends_at,
+--   remaining (when paused), queue [word ids], idx (current position), log [{id, ok}], correct, passes
+create or replace function hh_charades_state() returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare s jsonb := hh_state_get('charades');
 begin
-  me := hh_me(p_token);
-  if (s->>'word_id') is not null then select * into w from hh_charades_words where id = (s->>'word_id')::int; end if;
-  v_actor := nullif(s->>'actor_player', '')::uuid;
-  v_hide := (s->>'guessing_team')::int is not distinct from me.team_id and (v_actor is null or v_actor <> me.id);
-  return jsonb_build_object('now', now(),
-    'guessing_team', (s->>'guessing_team')::int,
-    'actor', (select name from hh_players where id = v_actor),
-    'is_actor', v_actor = me.id,
-    'hidden', v_hide,
-    'shown', coalesce((s->>'shown')::boolean, false) and w.id is not null,
-    'word', case when not v_hide and coalesce((s->>'shown')::boolean, false) then w.word else null end,
-    'category', case when coalesce((s->>'shown')::boolean, false) then nullif(w.category, '') else null end,
-    'started_at', s->>'started_at',
-    'round', (select count(*) from hh_charades_words where used),
-    'timer', case when hh_cfg_bool(array['charades','showTimer'], false) then hh_cfg_num(array['charades','timerSeconds'], 60) else null end);
+  -- A running round ends by itself a few seconds after its time is up
+  if s->>'status' = 'live' and (s->>'ends_at')::timestamptz + interval '3 seconds' < now() then
+    s := s || jsonb_build_object('status', 'over');
+    update hh_state set value = s, updated_at = now() where key = 'charades' and value->>'status' = 'live';
+  end if;
+  return s;
 end $$;
 
--- Admin controls: team <id|null> | actor <uuid|null> | next | show | hide | clear | reset_used | got_it | skip | word <id>
+create or replace function hh_charades_word(p_id int) returns text
+language sql stable security definer set search_path = public as $$ select word from hh_charades_words where id = p_id $$;
+
+create or replace function hh_charades_view(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; s jsonb; v_team int; v_actor boolean; v_hide boolean; v_cur int;
+begin
+  me := hh_me(p_token);
+  s := hh_charades_state();
+  v_team := (s->>'team')::int;
+  v_actor := (s->>'actor') is not null and (s->>'actor')::uuid = me.id;
+  v_hide := v_team is not distinct from me.team_id and not v_actor;
+  v_cur := (s->'queue'->>(coalesce((s->>'idx')::int, 0)))::int;
+  return jsonb_build_object('now', now(),
+    'status', coalesce(s->>'status', 'idle'), 'team', v_team,
+    'actor', (select name from hh_players where id = (s->>'actor')::uuid),
+    'guesser', (select name from hh_players where id = (s->>'guesser')::uuid),
+    'is_actor', v_actor, 'is_guesser', (s->>'guesser') is not null and (s->>'guesser')::uuid = me.id, 'hidden', v_hide,
+    'seconds', (s->>'seconds')::int, 'points', (s->>'points')::int,
+    'starts_at', s->>'starts_at', 'ends_at', s->>'ends_at', 'remaining', (s->>'remaining')::numeric,
+    'correct', coalesce((s->>'correct')::int, 0), 'passes', coalesce((s->>'passes')::int, 0), 'idx', coalesce((s->>'idx')::int, 0),
+    'word', case when not v_hide and s->>'status' in ('live', 'paused') then hh_charades_word(v_cur) else null end,
+    -- The actor's phone gets the whole queue so it never waits for the network between words
+    'queue', case when v_actor and s->>'status' in ('live', 'paused') then
+        (select coalesce(jsonb_agg(jsonb_build_object('id', q.id::int, 'word', hh_charades_word(q.id::int)) order by q.n), '[]'::jsonb)
+           from jsonb_array_elements_text(coalesce(s->'queue', '[]'::jsonb)) with ordinality q(id, n)) else null end,
+    'log', case when s->>'status' = 'over' or v_actor or (not v_hide and s->>'status' in ('live', 'paused')) then
+        (select coalesce(jsonb_agg(jsonb_build_object('word', hh_charades_word((l->>'id')::int), 'ok', (l->>'ok')::boolean) order by n), '[]'::jsonb)
+           from jsonb_array_elements(coalesce(s->'log', '[]'::jsonb)) with ordinality x(l, n)) else null end);
+end $$;
+
+-- The actor taps "Start" on the game phone: 3-second countdown, then the clock runs
+create or replace function hh_charades_go(p_token text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; s jsonb; v_queue jsonb;
+begin
+  me := hh_me(p_token);
+  select value into s from hh_state where key = 'charades' for update;
+  if s is null or s->>'status' <> 'ready' then raise exception 'The round is not ready. Ask an admin to tap "Get ready".'; end if;
+  if (s->>'actor')::uuid <> me.id then raise exception 'Only the actor''s phone can start the round.'; end if;
+  select coalesce(jsonb_agg(id order by sort, id), '[]'::jsonb) into v_queue
+    from (select id, sort from hh_charades_words where not used order by sort, id limit 80) w;
+  if jsonb_array_length(v_queue) = 0 then raise exception 'No words left. An admin needs to add words or tap "Use all words again".'; end if;
+  s := s || jsonb_build_object('status', 'live', 'starts_at', now() + interval '3 seconds',
+         'ends_at', now() + interval '3 seconds' + make_interval(secs => coalesce((s->>'seconds')::int, 60)),
+         'queue', v_queue, 'idx', 0, 'log', '[]'::jsonb, 'correct', 0, 'passes', 0);
+  update hh_charades_words set used = true where id = (v_queue->>0)::int;
+  update hh_state set value = s, updated_at = now() where key = 'charades';
+  return hh_charades_view(p_token);
+end $$;
+
+-- Head down (correct) or head up (pass) on word number p_idx. Repeats of the same tilt are ignored.
+create or replace function hh_charades_mark(p_token text, p_idx int, p_ok boolean) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare me hh_players; s jsonb; v_idx int; v_id int; v_next int; v_pts int;
+begin
+  me := hh_me(p_token);
+  select value into s from hh_state where key = 'charades' for update;
+  if s is null or s->>'status' <> 'live' then return jsonb_build_object('ok', false, 'message', 'The round is not running.'); end if;
+  if (s->>'actor')::uuid <> me.id then raise exception 'Only the actor''s phone can do that.'; end if;
+  v_idx := coalesce((s->>'idx')::int, 0);
+  if p_idx <> v_idx then return jsonb_build_object('ok', true, 'idx', v_idx); end if;          -- already counted
+  if now() > (s->>'ends_at')::timestamptz + interval '3 seconds' then return jsonb_build_object('ok', false, 'message', 'Time is up.'); end if;
+  v_id := (s->'queue'->>v_idx)::int;
+  s := s || jsonb_build_object('log', coalesce(s->'log', '[]'::jsonb) || jsonb_build_array(jsonb_build_object('id', v_id, 'ok', p_ok)),
+                               'idx', v_idx + 1,
+                               'correct', coalesce((s->>'correct')::int, 0) + case when p_ok then 1 else 0 end,
+                               'passes', coalesce((s->>'passes')::int, 0) + case when p_ok then 0 else 1 end);
+  v_next := (s->'queue'->>(v_idx + 1))::int;
+  if v_next is null then s := s || jsonb_build_object('status', 'over');
+  else update hh_charades_words set used = true where id = v_next; end if;
+  update hh_state set value = s, updated_at = now() where key = 'charades';
+  if p_ok then
+    v_pts := coalesce((s->>'points')::int, 10);
+    perform hh_add_points((s->>'team')::int, null, v_pts, 'Charades: guessed "' || coalesce(hh_charades_word(v_id), '') || '"', 'Charades', 'charades');
+  end if;
+  return jsonb_build_object('ok', true, 'idx', v_idx + 1);
+end $$;
+
+-- Admin controls: setup {team, actor, guesser, seconds, points} | ready | pause | resume | end | clear | reset_used
 create or replace function hh_admin_charades(p_action text, p_value text default null) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare s jsonb := hh_state_get('charades'); v_id int; v_team int; v_pts int;
+declare s jsonb := hh_charades_state(); v jsonb; v_left numeric;
 begin
   if not hh_is_admin() then raise exception 'Only admins can do that.'; end if;
-  if p_action = 'team' then
-    s := s || jsonb_build_object('guessing_team', nullif(p_value, '')::int, 'actor_player', null);
-  elsif p_action = 'actor' then
-    s := s || jsonb_build_object('actor_player', nullif(p_value, ''));
-  elsif p_action in ('next', 'got_it', 'skip') then
-    if p_action = 'got_it' and hh_cfg_bool(array['charades','autoPoints'], false) then
-      v_team := (s->>'guessing_team')::int; v_pts := hh_cfg_num(array['charades','gotItPoints'], 10)::int;
-      perform hh_add_points(v_team, null, v_pts,
-        'Charades: guessed "' || coalesce((select word from hh_charades_words where id = (s->>'word_id')::int), '') || '"', 'Charades', 'charades');
-    end if;
-    select id into v_id from hh_charades_words where not used order by sort, id limit 1;
-    if v_id is null then raise exception 'No words left. Add more, or tap "Use all words again".'; end if;
-    update hh_charades_words set used = true where id = v_id;
-    s := s || jsonb_build_object('word_id', v_id, 'shown', true, 'started_at', now());
-  elsif p_action = 'word' then
-    v_id := p_value::int;
-    update hh_charades_words set used = true where id = v_id;
-    s := s || jsonb_build_object('word_id', v_id, 'shown', true, 'started_at', now());
-  elsif p_action = 'show' then s := s || jsonb_build_object('shown', true);
-  elsif p_action = 'hide' then s := s || jsonb_build_object('shown', false);
-  elsif p_action = 'clear' then s := '{}'::jsonb;
-  elsif p_action = 'reset_used' then update hh_charades_words set used = false where true;
+  if p_action = 'setup' then
+    if s->>'status' in ('live', 'paused') then raise exception 'End the current round first.'; end if;
+    v := coalesce(p_value, '{}')::jsonb;
+    s := jsonb_build_object('status', 'idle', 'team', nullif(v->>'team', '')::int, 'actor', nullif(v->>'actor', ''), 'guesser', nullif(v->>'guesser', ''),
+           'seconds', least(greatest(coalesce(nullif(v->>'seconds', '')::int, 60), 10), 600), 'points', coalesce(nullif(v->>'points', '')::int, 10));
+  elsif p_action = 'ready' then
+    if s->>'team' is null or s->>'actor' is null then raise exception 'Pick the team and the actor first.'; end if;
+    if s->>'status' in ('live', 'paused') then raise exception 'A round is already running.'; end if;
+    s := s || jsonb_build_object('status', 'ready', 'log', '[]'::jsonb, 'correct', 0, 'passes', 0, 'idx', 0) - 'queue' - 'starts_at' - 'ends_at';
+  elsif p_action = 'pause' then
+    if s->>'status' <> 'live' then raise exception 'No round is running.'; end if;
+    v_left := greatest(extract(epoch from (s->>'ends_at')::timestamptz - greatest(now(), (s->>'starts_at')::timestamptz)), 0);
+    s := s || jsonb_build_object('status', 'paused', 'remaining', round(v_left, 1));
+  elsif p_action = 'resume' then
+    if s->>'status' <> 'paused' then raise exception 'The round is not paused.'; end if;
+    s := (s || jsonb_build_object('status', 'live', 'starts_at', now(), 'ends_at', now() + make_interval(secs => coalesce((s->>'remaining')::numeric, 0)::double precision))) - 'remaining';
+  elsif p_action = 'end' then
+    s := s || jsonb_build_object('status', 'over');
+  elsif p_action = 'clear' then
+    s := jsonb_build_object('status', 'idle', 'team', s->'team', 'actor', s->'actor', 'guesser', s->'guesser', 'seconds', s->'seconds', 'points', s->'points');
+  elsif p_action = 'reset_used' then
+    update hh_charades_words set used = false where true;
   else raise exception 'Unknown action.';
   end if;
   insert into hh_state(key, value, updated_at) values ('charades', s, now())
@@ -2029,7 +2103,7 @@ begin
     'hh_room_note(integer,uuid,text,text)','hh_rp_name(integer,uuid)','hh_lms_start_tokens(jsonb,integer)','hh_room_ko(integer,uuid)',
     'hh_room_end_game(integer,boolean)','hh_room_new_turn(integer,timestamp with time zone,boolean)','hh_room_end_turn(integer)','hh_room_tick(integer)',
     'hh_hunt_order()','hh_hunt_fill()','hh_hunt_fill_trg()','hh_players_team_trg()','hh_hunt_team(integer)','hh_hunt_nav_name()',
-    'hh_hunt_require_nav(text,hh_players,hh_hunt_teams)','hh_hunt_started(jsonb)','hh_hunt_next(integer,text)','hh_answer_ok(text,text,integer)',
+    'hh_hunt_require_nav(text,hh_players,hh_hunt_teams)','hh_hunt_started(jsonb)','hh_charades_word(integer)','hh_charades_state()','hh_hunt_next(integer,text)','hh_answer_ok(text,text,integer)',
     'hh_team_totals()','hh_cfg()','hh_cfg_num(text[],numeric)','hh_cfg_bool(text[],boolean)','hh_state_get(text)','hh_lms_rules(jsonb)']
   loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);

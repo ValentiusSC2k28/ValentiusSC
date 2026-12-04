@@ -95,7 +95,12 @@ Shows the player's name, team, points, MVP rank, games played and won, and what 
 
 Both can be hidden in their admin sections.
 
-- **Charades** (Admin → Charades): paste words (one per line, optional category, shuffled). During the game pick the team that is guessing and, if you like, the actor, then tap **Next word**. Every phone shows the word in big letters, except the guessing team's phones ("No peeking!"); the chosen actor still sees it. A countdown timer and automatic "Got it" points are optional and off by default.
+- **Charades (heads-up, v7)** (Admin → Charades): paste words (one per line, optional category). Then pick the guessing team, the actor and the guesser, set the round length (default 60 s) and points per correct word (default 10), and tap **Save & get ready**.
+  - The **actor's phone is the game phone**. The actor taps **Tap to start**, then puts the phone on the guesser's forehead in landscape, with the screen facing the actor. After a 3-second countdown the word shows.
+  - **Tilt down** (guesser nods the head down) = correct, adds the points to the team straight away. **Tilt up** = pass, free, no penalty. If the motion sensor is blocked, big ✓ / ↷ buttons work as a backup.
+  - Everyone else on other teams sees the word on their own phones; the guessing team's phones show "No peeking!".
+  - In the Charades tab the actor can switch **Landscape / Portrait**, flip the screen, swap the tilt direction, and use **Test my phone's tilt** before a round.
+  - Admins can pause, resume or end a round from the live panel. **Use all words again** puts used words back in the pile. Load plenty of words: a 60-second round can use 15–20.
 - **Karaoke** (Admin → Karaoke): add songs in any order: title, artist, singer, the singer's sign-in (so they can't rate themselves), team and lyrics. Choose who is singing, tap **Music started** when the instrumental starts, then **Song finished: open rating**. Everyone sees who is singing, the lyrics and who is up next. The audience rates out of 10 (one rating each, changeable); averages appear under Past performances. Points from ratings are optional and off by default.
 - **Lyrics:** "Find synced lyrics" fills them in from LRCLIB (free, no key). Synced lyrics light up line by line on every phone; plain lyrics auto-scroll with a speed slider on each phone. Details in `KARAOKE-SYNCED-LYRICS.md`.
 
